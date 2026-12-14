@@ -17,3 +17,19 @@
 - Version 1.0.9 can request this update. The stricter check in 1.0.10 requires a signed running application, so the next upgrade from this unsigned build requires a manual installation. Keep your existing profile to retain saved settings.
 
 For available installers and platform versions, see the [download page](https://venes.org/fjoscam/).
+
+## Windows installer verification
+
+The unsigned file `Fjoscam Setup 1.0.10.exe` is 121,934,786 bytes. Its SHA-256 is
+
+```text
+a7869c15e29cfe44b2186d4db7a55a56e51c43ac57360ce77d3e9ef2e3bed8dd
+```
+
+From the folder containing the download, run the following in PowerShell and compare the full hash.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\Fjoscam Setup 1.0.10.exe'
+```
+
+The Windows build used source commit `b660a35`, Node 22.23.2 and npm 10.9.8. The project owner opted for an unsigned Windows package for this version. The default signed build and the in-app signature checks remain in place. The 1.0.9 differential update plan reproduced the installer byte for byte in a local check. Installation and restart on an existing PC still need a field test.
