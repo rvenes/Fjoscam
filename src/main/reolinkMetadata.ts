@@ -38,7 +38,7 @@ export function parseDeviceInfo(value: unknown): CameraDeviceInfo {
   return {
     name: text(item?.name), model: text(item?.model),
     uid: text(item?.uid) ?? text(item?.serial),
-    firmware: text(item?.version), hardware: text(item?.hardVer),
+    firmware: text(item?.version) ?? text(item?.firmVer), hardware: text(item?.hardVer),
   };
 }
 

@@ -12,7 +12,9 @@ describe('diagnostic report privacy', () => {
       rtspsTrust: { origin: 'private-origin', fingerprint256: 'private-fingerprint' }, allowInsecureOnvif: false,
       futurePrivateField: 'private-future',
     }] } as unknown as AppState;
-    const report = diagnosticReport(state, { version: '1.0.9', platform: 'darwin', arch: 'arm64', electron: 'test', node: 'test', uptimeSeconds: 5, mainMemoryBytes: 1234 });
+    const counts = { profilesReceived: 5, profilesFailed: 1, videoChecks: 9, freshVideoChecks: 7, extra: 'private-url' };
+    const report = diagnosticReport(state, { version: '1.0.9', platform: 'darwin', arch: 'arm64', electron: 'test', node: 'test', uptimeSeconds: 5, mainMemoryBytes: 1234 }, counts);
+    expect(report.healthSinceStartup).toEqual({ profilesReceived: 5, profilesFailed: 1, videoChecks: 9, freshVideoChecks: 7 });
     expect(JSON.stringify(report)).not.toContain('private-');
     expect(report.configurationRecovered).toBe(true);
     expect(report.cameras).toEqual([{ number: 1, active: true, kind: 'generic', controlTransport: 'none', quality: 'high',

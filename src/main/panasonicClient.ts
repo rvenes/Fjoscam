@@ -50,12 +50,19 @@ export function openPanasonicStream(camera: CameraWithSecret, signal?: AbortSign
 }
 
 async function requestPanasonic(url: URL, camera: CameraWithSecret): Promise<void> {
-  const response = await requestPanasonicStream(url, camera);
-  response.resume();
-  await new Promise<void>((resolve, reject) => {
-    response.on('end', resolve);
-    response.on('error', reject);
-  });
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), 7000);
+  try {
+    const response = await requestPanasonicStream(url, camera, controller.signal);
+    let size = 0;
+    for await (const chunk of response) {
+      size += chunk.length;
+      if (size > 256 * 1024) throw new Error('Panasonic control response exceeded the size limit.');
+    }
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error('Panasonic control timed out. Check the camera.');
+    throw error;
+  } finally { clearTimeout(deadline); }
 }
 
 function requestPanasonicStream(url: URL, camera: CameraWithSecret, signal?: AbortSignal): Promise<IncomingMessage> {

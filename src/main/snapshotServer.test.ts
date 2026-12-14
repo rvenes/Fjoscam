@@ -1,4 +1,5 @@
 import { get } from 'node:http';
+import { CameraHttpError } from './cameraErrors.js';
 import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -66,6 +67,51 @@ describe('SnapshotServer', () => {
     expect(getSnapshot).not.toHaveBeenCalled();
   });
 
+  it('stops polling an open MJPEG response and rejects late GETs without reading credentials again', async () => {
+    const getCameraWithSecret = vi.fn(async () => ({ id: 'cam1', kind: 'reolink' }));
+    const getSnapshot = vi.fn(async () => ({ bytes: Buffer.from([0xff, 0xd8, 0xff, 0xd9]), contentType: 'image/jpeg' }));
+    server = new SnapshotServer({ getCameraWithSecret } as unknown as CameraStore, { getSnapshot } as unknown as ReolinkClient);
+    await server.start();
+    const base = server.getMjpegUrl('cam1');
+    const url = base + '?r=5&lens=0&q=high';
+    const authorization = server.playbackAuthorization(url, 'GET')!;
+    const request = get(url, { headers: { authorization } }, response => { response.on('error', () => {}); response.resume(); });
+    request.on('error', () => {});
+    await vi.waitFor(() => expect(server!.getPlaybackHealth(url).frames).toBeGreaterThan(0));
+    server.releaseMjpeg(base);
+    const count = getSnapshot.mock.calls.length;
+    await new Promise(resolve => setTimeout(resolve, 400));
+    expect(server.getPlaybackHealth(url).ended).toBe(true);
+    expect(request.destroyed).toBe(true);
+    expect(getSnapshot).toHaveBeenCalledTimes(count);
+    expect((await fetchUrl(url, authorization)).statusCode).toBe(410);
+    expect(getCameraWithSecret).toHaveBeenCalledOnce();
+  });
+
+  it('preserves a new reader of the same frame and aborts only after the last view closes', async () => {
+    let signal!: AbortSignal;
+    const getSnapshot = vi.fn((_camera, abort: AbortSignal) => {
+      signal = abort;
+      return new Promise((_resolve, reject) => abort.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+    });
+    server = new SnapshotServer({ getCameraWithSecret: async () => ({ id: 'cam1', kind: 'reolink' }) } as unknown as CameraStore,
+      { getSnapshot } as unknown as ReolinkClient);
+    await server.start();
+    const first = server.getMjpegUrl('cam1'), second = server.getMjpegUrl('cam1');
+    expect(first).not.toBe(second);
+    for (const url of [first, second]) {
+      get(url, { headers: { authorization: server.playbackAuthorization(url, 'GET')! } }).on('error', () => {});
+      await vi.waitFor(() => expect(server!.getPlaybackHealth(url).ready).toBe(true));
+    }
+    server.releaseMjpeg(first);
+    server.releaseMjpeg(first);
+    expect(getSnapshot).toHaveBeenCalledOnce();
+    expect(signal.aborted).toBe(false);
+    expect(server.getPlaybackHealth(second).ended).toBe(false);
+    server.releaseMjpeg(second);
+    expect(signal.aborted).toBe(true);
+  });
+
   it('aborts a pending snapshot when its viewer disconnects without starting another polling iteration', async () => {
     let signal!: AbortSignal;
     const getSnapshot = vi.fn((_camera, abort: AbortSignal) => {
@@ -91,8 +137,8 @@ describe('SnapshotServer', () => {
     });
     server = new SnapshotServer({ getCameraWithSecret: async (id: string) => ({ id, kind: 'panasonic' }) } as unknown as CameraStore, {} as ReolinkClient);
     await server.start();
-    for (const id of ['A', 'B']) {
-      const url = server.getMjpegUrl(id);
+    const urls = ['A', 'B'].map(id => server!.getMjpegUrl(id));
+    for (const url of urls) {
       const request = get(url, { headers: { authorization: server.playbackAuthorization(url, 'GET')! } }, (response) => { response.on('error', () => undefined); response.resume(); });
       request.on('error', () => undefined);
     }
@@ -101,10 +147,35 @@ describe('SnapshotServer', () => {
     expect(signals.get('A')!.aborted).toBe(true);
     await vi.waitFor(() => expect(upstreams.get('A')!.destroyed).toBe(true));
     expect(signals.get('B')!.aborted).toBe(false); expect(upstreams.get('B')!.destroyed).toBe(false);
-    expect(server.getPlaybackHealth(server.getMjpegUrl('A')).ended).toBe(true);
+    expect(server.getPlaybackHealth(urls[0]).ended).toBe(true);
     server.releaseAll();
     expect(signals.get('B')!.aborted).toBe(true);
     await vi.waitFor(() => expect(upstreams.get('B')!.destroyed).toBe(true));
+  });
+
+  it('ends MJPEG on login rejection without repeating the request', async () => {
+    const getSnapshot = vi.fn().mockRejectedValue(new CameraHttpError(401));
+    server = new SnapshotServer({ getCameraWithSecret: async () => ({ id: 'cam1', kind: 'reolink' }) } as unknown as CameraStore,
+      { getSnapshot } as unknown as ReolinkClient);
+    await server.start();
+    const url = server.getMjpegUrl('cam1');
+    expect((await fetchAuthorized(url)).body.length).toBe(0);
+    expect(getSnapshot).toHaveBeenCalledOnce();
+    expect(server.getPlaybackHealth(url)).toMatchObject({ frames: 0, ended: true });
+  });
+
+  it('shares an in-flight snapshot between simultaneous readers', async () => {
+    let release!: (value: unknown) => void;
+    const getSnapshot = vi.fn(() => new Promise(resolve => { release = resolve; }));
+    const getCameraWithSecret = vi.fn(async () => ({ id: 'cam1', kind: 'reolink' }));
+    server = new SnapshotServer({ getCameraWithSecret } as unknown as CameraStore, { getSnapshot } as unknown as ReolinkClient);
+    await server.start();
+    const url = server.getSnapshotUrl('cam1');
+    const results = Promise.all([fetchAuthorized(url), fetchAuthorized(url)]);
+    await vi.waitFor(() => expect(getCameraWithSecret).toHaveBeenCalledTimes(2));
+    release({ bytes: Buffer.from([0xff, 0xd8, 0xff, 0xd9]), contentType: 'image/jpeg' });
+    expect((await results).map(result => result.statusCode)).toEqual([200, 200]);
+    expect(getSnapshot).toHaveBeenCalledOnce();
   });
 
   it('serves a snapshot without a CORS header', async () => {

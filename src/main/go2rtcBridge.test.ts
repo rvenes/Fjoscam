@@ -57,6 +57,7 @@ describe.skipIf(process.platform !== 'win32' && process.platform !== 'darwin')('
     const config = await readFile(join(paths.userData, 'go2rtc/go2rtc.yaml'), 'utf8');
     expect(config).not.toContain('synthetic-password');
     expect(config).not.toContain('rtsp://');
+    expect(config).toContain('ice_servers: []');
     expect(config).toContain('  listen: ""');
     expect(config).toContain('${FJOSCAM_BRIDGE_PASSWORD}');
 
@@ -70,6 +71,8 @@ describe.skipIf(process.platform !== 'win32' && process.platform !== 'darwin')('
       expect((await fetch(`http://127.0.0.1:1984${path}`, { headers })).status).toBe(200);
     }
     expect((await fetch('http://127.0.0.1:1984/api/config', { headers })).status).toBe(404);
+    const script = await (await fetch('http://127.0.0.1:1984/video-rtc.js', { headers })).text();
+    expect(script).not.toMatch(/stuns?:|turns?:/i);
     const registered = await (await fetch('http://127.0.0.1:1984/api/streams', { headers })).json();
     expect(registered).toHaveProperty('fjoscam_synthetic');
     expect(bridge.playbackAuthorization('http://127.0.0.1:1984/api/streams', 'GET')).toBeUndefined();
@@ -145,7 +148,9 @@ describe.skipIf(process.platform !== 'win32' && process.platform !== 'darwin')('
       server.setSecureContext(second);
       const changed = await probe(); await changed.arrayBuffer();
       expect(changed.status).toBe(500); expect(requests).toHaveLength(0);
+      expect(bridge.observePlayback(stream.pageUrl).reason).toBe('certificate');
       server.setSecureContext(first);
+      await bridge.getStream('synthetic');
       const good = await probe(); const info = await good.json();
       expect(good.status).toBe(200);
       expect(JSON.stringify(info)).toContain('H264'); expect(JSON.stringify(info)).toContain('PCMU');
@@ -255,6 +260,8 @@ describe.skipIf(process.platform !== 'win32' && process.platform !== 'darwin')('
     const headers = { authorization: bridge.playbackAuthorization(first.pageUrl, 'GET')! };
     await bridge.invalidateCamera('synthetic');
     await vi.waitFor(() => expect(bridge.observePlayback(other.pageUrl).state).toBe('running'));
+    const script = await (await fetch('http://127.0.0.1:1984/video-rtc.js', { headers })).text();
+    expect(script).not.toMatch(/stuns?:|turns?:/i);
     const registered = await (await fetch('http://127.0.0.1:1984/api/streams', { headers })).json();
     expect(registered).not.toHaveProperty('fjoscam_synthetic'); expect(registered).toHaveProperty('fjoscam_another');
   }, 15000);

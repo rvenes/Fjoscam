@@ -13,6 +13,8 @@ vi.mock('electron-updater', () => ({ autoUpdater: Object.assign(fixture.updater,
   on: (name: string, callback: (value?: any) => void) => fixture.listeners.set(name, callback),
   checkForUpdates: fixture.check, downloadUpdate: fixture.download, quitAndInstall: fixture.install,
 }) }));
+vi.mock('./verifyInstaller.js', () => ({ verifyInstaller: vi.fn() }));
+import { verifyInstaller } from './verifyInstaller.js';
 import { AppUpdater } from './updater.js';
 
 beforeEach(() => {
@@ -47,6 +49,15 @@ describe('explicit updater operations and status', () => {
     expect(send).toHaveBeenLastCalledWith('app:update-status', { state: 'downloaded', currentVersion: '1.0.7', version: '1.0.8' });
     expect(fixture.install).not.toHaveBeenCalled();
     await updater.quitAndInstall(); expect(fixture.install).toHaveBeenCalledExactlyOnceWith(false, true);
+  });
+  it('blocks installation before preparation on an invalid signer', async () => {
+    const prepare = vi.fn();
+    const updater = new AppUpdater(prepare);
+    fixture.listeners.get('update-downloaded')!({ version: '1.0.8', downloadedFile: 'test.exe' });
+    vi.mocked(verifyInstaller).mockRejectedValueOnce(new Error('Untrusted signer'));
+    await expect(updater.quitAndInstall()).rejects.toThrow('Could not prepare');
+    expect(prepare).not.toHaveBeenCalled();
+    expect(fixture.install).not.toHaveBeenCalled();
   });
   it('requires a downloaded update before attempting preparation', async () => {
     const prepare = vi.fn(); const updater = new AppUpdater(prepare);

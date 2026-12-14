@@ -9,14 +9,14 @@ import { CameraHttpError } from './cameraErrors.js';
 const httpAgent = new HttpAgent({ keepAlive: true, maxSockets: 16 });
 const httpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 16 });
 
-export async function requestJson<T>(url: URL, body: unknown, redirects = 2, httpsTrust?: HttpsTrust): Promise<T> {
+export async function requestJson<T>(url: URL, body: unknown, redirects = 2, httpsTrust?: HttpsTrust, timeoutMs = 6000): Promise<T> {
   const bytes = await requestBuffer(
     url,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: Buffer.from(JSON.stringify(body)),
-      timeoutMs: 6000,
+      timeoutMs,
       httpsTrust,
     },
     redirects,

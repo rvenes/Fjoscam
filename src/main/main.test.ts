@@ -15,7 +15,7 @@ const state = vi.hoisted(() => ({
   install: vi.fn(),
   installWith: undefined as undefined | ((launch: () => void) => Promise<void>),
   quit: vi.fn(), snapshotStart: vi.fn(async () => 1234), snapshotStop: vi.fn(async () => undefined),
-  invalidateSnapshot: vi.fn(), releaseSnapshots: vi.fn(),
+  invalidateSnapshot: vi.fn(), releaseMjpeg: vi.fn(), releaseSnapshots: vi.fn(),
   bridgeStop: vi.fn(async () => undefined), invalidateStream: vi.fn(), logoutAll: vi.fn(async () => undefined),
   observePlayback: vi.fn<() => BridgeHealth>(),
   releaseStreams: vi.fn(async () => undefined),
@@ -25,7 +25,7 @@ const state = vi.hoisted(() => ({
   setStreamChannel: vi.fn(async () => ({ cameras: [], activeCameraId: null })),
   setStreamQuality: vi.fn(async () => ({ cameras: [], activeCameraId: null })),
   getPresets: vi.fn(async (_camera: CameraWithSecret) => []),
-  sendPtz: vi.fn(async (_camera: CameraWithSecret, _command: PtzCommand) => {}),
+  sendPtz: vi.fn(async (_camera: CameraWithSecret, _command: PtzCommand, _current?: () => boolean, _options?: { focusHeld?: () => boolean }) => {}),
   removeCamera: vi.fn(async () => ({ cameras: [], activeCameraId: null })),
   inspectStream: vi.fn(async (_url: string) => ({ origin: 'rtsps://192.0.2.1:554', fingerprint256: Array(32).fill('AB').join(':') })),
   testReolink: vi.fn(async () => ({ ok: true, scope: 'api', message: 'Camera API connected' })),
@@ -55,15 +55,15 @@ vi.mock('electron', () => ({
   Menu: { buildFromTemplate: () => [], setApplicationMenu: vi.fn() },
   ipcMain: { handle: (name: string, fn: (...args: any[]) => any) => state.handlers.set(name, fn) },
   powerMonitor: { on: (name: string, fn: () => void) => state.powerEvents.set(name, fn) },
-  session: { defaultSession: { webRequest: { onBeforeSendHeaders: vi.fn() } } },
+  session: { defaultSession: { setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(), webRequest: { onBeforeSendHeaders: vi.fn() } } },
   shell: {},
   dialog: { showErrorBox: state.showError, showSaveDialog: state.saveDialog },
 }));
 vi.mock('node:fs/promises', () => ({ writeFile: state.writeReport }));
 vi.mock('./store.js', () => ({ CameraStore: class { getState = state.getState; getCameraWithSecret = state.getCamera; saveCamera = state.saveCamera; removeCamera = state.removeCamera; setStreamChannel = state.setStreamChannel; setStreamQuality = state.setStreamQuality; } }));
-vi.mock('./snapshotServer.js', () => ({ SnapshotServer: class { start = state.snapshotStart; stop = state.snapshotStop; testPanasonic = state.testPanasonic; invalidateCamera = state.invalidateSnapshot; releaseAll = state.releaseSnapshots; } }));
+vi.mock('./snapshotServer.js', () => ({ SnapshotServer: class { start = state.snapshotStart; stop = state.snapshotStop; testPanasonic = state.testPanasonic; invalidateCamera = state.invalidateSnapshot; releaseMjpeg = state.releaseMjpeg; releaseAll = state.releaseSnapshots; } }));
 vi.mock('./go2rtcBridge.js', () => ({ Go2RtcBridge: class { stop = state.bridgeStop; invalidateCamera = state.invalidateStream; observePlayback = state.observePlayback; releaseAll = state.releaseStreams; } }));
-vi.mock('./reolinkClient.js', () => ({ ReolinkClient: class { logoutAll = state.logoutAll; getPresets = state.getPresets; sendPtz = state.sendPtz; updateCameraConfiguration = vi.fn(); testConnection = state.testReolink; getCameraName = state.getCameraName; getZoomFocus = state.getZoomFocus; setWhiteLed = state.setWhiteLed; getIrLights = state.readLight; getWhiteLed = state.readLight; getSirenConfig = state.readLight; playSiren = state.playSiren; } }));
+vi.mock('./reolinkClient.js', () => ({ ReolinkClient: class { getProfile = async () => ({ channels: [], capabilities: { ptz: true, zoomFocus: true, focus: true, preciseFocus: true, whiteLed: true, presets: true } }); logoutAll = state.logoutAll; getPresets = state.getPresets; sendPtz = state.sendPtz; updateCameraConfiguration = vi.fn(); testConnection = state.testReolink; getCameraName = state.getCameraName; getZoomFocus = state.getZoomFocus; setWhiteLed = state.setWhiteLed; getIrLights = state.readLight; getWhiteLed = state.readLight; getSirenConfig = state.readLight; playSiren = state.playSiren; } }));
 vi.mock('./updater.js', () => ({ AppUpdater: class {
   constructor(installWith: (launch: () => void) => Promise<void>) { state.installWith = installWith; }
   quitAndInstall() { return state.installWith!(state.install); }
@@ -84,6 +84,35 @@ beforeEach(() => {
 afterEach(() => { Object.defineProperty(process, 'platform', { value: originalPlatform }); });
 
 describe('application service lifetime', () => {
+  it('returns the committed state with a warning if old stream cleanup fails', async () => {
+    state.invalidateStream.mockRejectedValueOnce(new Error('Synthetic failure'));
+    await import('./main.js');
+    await vi.waitFor(() => expect(state.handlers.has('camera:save')).toBe(true));
+    const sender = state.windows[0].webContents;
+    const result = await state.handlers.get('camera:save')!({ sender, senderFrame: sender.mainFrame }, validCamera, 'camera');
+    expect(result).toEqual({ cameras: [], activeCameraId: null, cleanupWarning: true });
+  });
+  it('does not quit in the middle of an accepted local save', async () => {
+    let finish!: () => void;
+    state.saveCamera.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ cameras: [], activeCameraId: null }); }));
+    await import('./main.js');
+    await vi.waitFor(() => expect(state.handlers.has('camera:save')).toBe(true));
+    const sender = state.windows[0].webContents;
+    const saved = state.handlers.get('camera:save')!({ sender, senderFrame: sender.mainFrame }, validCamera);
+    state.appEvents.get('before-quit')!({ preventDefault: vi.fn() });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(state.quit).not.toHaveBeenCalled();
+    finish(); await saved;
+    await vi.waitFor(() => expect(state.quit).toHaveBeenCalled());
+  });
+  it('always logs out of a separate name preview including a failed read', async () => {
+    state.getCameraName.mockRejectedValueOnce(new Error('Synthetic failure'));
+    await import('./main.js');
+    await vi.waitFor(() => expect(state.handlers.has('camera:get-device-name')).toBe(true));
+    const sender = state.windows[0].webContents;
+    await expect(state.handlers.get('camera:get-device-name')!({ sender, senderFrame: sender.mainFrame }, validCamera)).rejects.toThrow('Synthetic failure');
+    expect(state.logoutAll).toHaveBeenCalledOnce();
+  });
   it('does not write diagnostics when the save dialog is cancelled', async () => {
     state.saveDialog.mockResolvedValueOnce({ canceled: true, filePath: undefined });
     await import('./main.js');
@@ -99,7 +128,7 @@ describe('application service lifetime', () => {
     await vi.waitFor(() => expect(state.handlers.has('app:export-diagnostics')).toBe(true));
     const sender = state.windows[0].webContents; const event = { sender, senderFrame: sender.mainFrame };
     expect(await state.handlers.get('app:export-diagnostics')!(event)).toBe(true);
-    expect(state.writeReport).toHaveBeenCalledWith('selected-report.json', expect.stringContaining('Settings and main-process runtime only'), { encoding: 'utf8', mode: 0o600 });
+    expect(state.writeReport).toHaveBeenCalledWith('selected-report.json', expect.stringContaining('aggregate playback/profile observations'), { encoding: 'utf8', mode: 0o600 });
     state.writeReport.mockRejectedValueOnce(new Error('EACCES private-directory'));
     await expect(state.handlers.get('app:export-diagnostics')!(event)).rejects.toThrow(/^Could not save the diagnostic report\. Try another folder\.$/);
   });
@@ -227,8 +256,30 @@ describe('application service lifetime', () => {
     await state.handlers.get(channel as string)!(event, ...(args as unknown[]));
     expect(state.invalidateSnapshot).toHaveBeenCalledWith('camera');
   });
+  it('withdraws only the matching camera and focus repeat, including during lookup', async () => {
+    state.getCamera.mockResolvedValue(validCamera);
+    await import('./main.js');
+    await vi.waitFor(() => expect(state.handlers.has('camera:cancel-focus-repeat')).toBe(true));
+    const sender = state.windows[0].webContents;
+    const event = { sender, senderFrame: sender.mainFrame };
+    const cancel = state.handlers.get('camera:cancel-focus-repeat')!;
+    const repeat = (repeatId: string) => state.handlers.get('camera:ptz')!(event, 'camera', { kind: 'focusPosition', position: 'far', repeatId });
+    const held = vi.fn();
+    const observe = async (_camera: CameraWithSecret, _command: PtzCommand, _current?: () => boolean, options?: { focusHeld?: () => boolean }) => {
+      held(options?.focusHeld?.());
+    };
+    state.sendPtz.mockImplementationOnce(observe).mockImplementationOnce(observe);
+    const first = repeat('first');
+    cancel(event, 'camera', 'first');
+    await first;
+    const second = repeat('second');
+    cancel(event, 'camera', 'first');
+    cancel(event, 'other', 'second');
+    await second;
+    expect(held.mock.calls).toEqual([[false], [true]]);
+  });
   it('routes absolute zoom through the PTZ queue and returns its final reading', async () => {
-    state.getCamera.mockResolvedValue(validCamera); state.getZoomFocus.mockResolvedValue({ zoom: 4 });
+    state.getCamera.mockResolvedValue(validCamera); state.sendPtz.mockResolvedValueOnce({ zoom: 4 } as never);
     await import('./main.js');
     await vi.waitFor(() => expect(state.handlers.has('camera:set-zoom-position')).toBe(true));
     const sender = state.windows[0].webContents; const event = { sender, senderFrame: sender.mainFrame };
@@ -259,6 +310,22 @@ describe('application service lifetime', () => {
     window.emit('enter-full-screen'); window.emit('leave-full-screen');
     expect(sender.send.mock.calls).toContainEqual(['app:fullscreen-changed', true]);
     expect(sender.send.mock.calls).toContainEqual(['app:fullscreen-changed', false]);
+  });
+  it('releases the exact MJPEG view and clears all on reload or suspend, never on player navigation', async () => {
+    await import('./main.js');
+    await vi.waitFor(() => expect(state.handlers.has('camera:release-mjpeg')).toBe(true));
+    const sender = state.windows[0].webContents;
+    const url = 'http://127.0.0.1:1234/mjpeg/' + 'a'.repeat(32);
+    await state.handlers.get('camera:release-mjpeg')!({ sender, senderFrame: sender.mainFrame }, url);
+    expect(state.releaseMjpeg).toHaveBeenCalledWith(url);
+    expect(state.invalidateStream).not.toHaveBeenCalled();
+    sender.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false });
+    sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true });
+    expect(state.releaseSnapshots).not.toHaveBeenCalled();
+    sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
+    expect(state.releaseSnapshots).toHaveBeenCalledOnce();
+    state.powerEvents.get('suspend')!();
+    expect(state.releaseSnapshots).toHaveBeenCalledTimes(2);
   });
   it('releases streams on explicit IPC, renderer crash and window destruction', async () => {
     await import('./main.js');

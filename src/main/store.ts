@@ -24,6 +24,7 @@ export class CameraStore {
   private readonly filePath: string;
   private readonly backupPath: string;
   private pendingWrite: Promise<unknown> = Promise.resolve();
+  private backupWarning = false;
   private recoveredFromBackup = false;
   private loadedFromBackup = false;
 
@@ -47,6 +48,12 @@ export class CameraStore {
         requireStreamUrl: !keepStreamUrl,
       });
       if (errors.length > 0) throw new Error(errors.join(' '));
+      if (previous && input.kind !== 'generic' && !input.password &&
+          ((previous.kind ?? 'reolink') !== (input.kind ?? 'reolink') || previous.username !== input.username.trim() ||
+           cameraHttpOrigin(previous) !== cameraHttpOrigin(input) || previous.rtspPort !== input.rtspPort ||
+           (input.allowInsecureOnvif && (!previous.allowInsecureOnvif || (previous.onvifPort ?? 8000) !== (input.onvifPort ?? 8000))))) {
+        throw new Error('Camera address, account or transport changed. Enter the password again.');
+      }
       if (input.rtspsTrust) {
         const streamUrl = input.streamUrl?.trim() || (previous && data.encryptedStreamUrls[previous.id]
           ? decryptSecret(data.encryptedStreamUrls[previous.id]).streamUrl : undefined);
@@ -179,8 +186,9 @@ export class CameraStore {
 
   private stateOf(data: PersistedData): AppState {
     return {
-      cameras: data.cameras.map(({ streamUrl: _secret, ...camera }) => ({
-        ...camera, hasStreamUrl: camera.kind === 'generic' && Boolean(data.encryptedStreamUrls[camera.id]),
+      ...(this.backupWarning ? { backupWarning: true } : {}),
+      cameras: data.cameras.map((camera) => ({
+        ...publicCamera(camera), hasStreamUrl: camera.kind === 'generic' && Boolean(data.encryptedStreamUrls[camera.id]),
       })),
       activeCameraId: data.activeCameraId,
       ...(this.recoveredFromBackup ? { configurationNotice: 'recovered-from-backup' as const } : {}),
@@ -224,7 +232,13 @@ export class CameraStore {
   }
 
   private async writeData(data: PersistedData): Promise<void> {
+    this.backupWarning = false;
+    const first = !await fileExists(this.filePath) && !await fileExists(this.backupPath);
     await writeAtomicData(this.filePath, data, () => this.backupCurrentFile());
+    if (first) {
+      try { await writeAtomicData(this.backupPath, data); }
+      catch { this.backupWarning = true; }
+    }
   }
 
   // Only a valid main file may overwrite the backup, so a corrupt main file
@@ -238,7 +252,7 @@ export class CameraStore {
     try {
       await writeAtomicData(this.backupPath, current);
     } catch {
-      // Preserve the existing backup if its atomic replacement is unavailable.
+      this.backupWarning = true;
     }
   }
 }
@@ -256,11 +270,35 @@ async function readPersistedFile(path: string): Promise<PersistedData | undefine
         Object.values(parsed.secrets).some((secret) => typeof secret !== 'string'))) return undefined;
     if (parsed.encryptedStreamUrls !== undefined && (!parsed.encryptedStreamUrls || typeof parsed.encryptedStreamUrls !== 'object' || Array.isArray(parsed.encryptedStreamUrls) ||
         Object.values(parsed.encryptedStreamUrls).some((secret) => typeof secret !== 'string'))) return undefined;
-    return { ...defaultData, ...parsed, secrets: { ...parsed.secrets }, encryptedStreamUrls: { ...parsed.encryptedStreamUrls } } as PersistedData;
+    for (const camera of parsed.cameras) {
+      const refs = camera.kind === 'generic' ? parsed.encryptedStreamUrls : parsed.secrets;
+      if (camera.kind === 'generic' && camera.streamUrl?.trim()) continue; // before migration
+      if (!refs || !Object.hasOwn(refs, camera.id) || !refs[camera.id].trim()) return undefined;
+    }
+    return { activeCameraId: parsed.activeCameraId ?? null, cameras: parsed.cameras,
+      secrets: { ...parsed.secrets }, encryptedStreamUrls: { ...parsed.encryptedStreamUrls } };
   } catch (error) {
     if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw new Error('Camera configuration is not accessible. No changes were saved.', { cause: error });
   }
+}
+
+function publicCamera(camera: CameraConfig): CameraConfig {
+  const { id, name, kind, host, protocol, httpPort, rtspPort, username, channel, streamChannel, lowLatency,
+    lensMode, allowInsecureOnvif, onvifPort, httpsTrust, rtspsTrust } = camera;
+  const trust = (value: typeof httpsTrust) => value && ({ origin: value.origin, fingerprint256: value.fingerprint256 });
+  return { id, name, kind, host, protocol, httpPort, rtspPort, username, channel, streamChannel, lowLatency,
+    lensMode, allowInsecureOnvif, onvifPort, httpsTrust: trust(httpsTrust), rtspsTrust: trust(rtspsTrust),
+    ...(kind === 'panasonic' ? { mjpegPath: publicPath(camera.mjpegPath), ptzPath: publicPath(camera.ptzPath) } : {}) };
+}
+
+function publicPath(path?: string) {
+  if (!path) return path;
+  const url = new URL(path, 'http://localhost');
+  for (const key of [...url.searchParams.keys()]) {
+    if (/password|passwd|pwd|token|secret|auth|key|session|user/i.test(key)) url.searchParams.delete(key);
+  }
+  return url.pathname + url.search;
 }
 
 function migrateData(data: PersistedData): PersistedData {
@@ -306,7 +344,10 @@ function isStoredCamera(value: unknown): value is StoredCamera {
       if (camera.kind === 'generic' || !isHttpsTrust(camera.httpsTrust) || camera.protocol !== 'https' || camera.httpsTrust.origin !== cameraHttpOrigin(camera)) return false;
     } catch { return false; }
   }
-  return typeof camera.id === 'string' && camera.id.length > 0 &&
+  if (camera.kind !== 'generic') {
+    try { cameraHttpOrigin(camera); } catch { return false; }
+  }
+  return typeof camera.lowLatency === 'boolean' && typeof camera.id === 'string' && camera.id.length > 0 &&
     [camera.name, camera.host, camera.username].every((field) => typeof field === 'string') &&
     (camera.kind === undefined || ['reolink', 'panasonic', 'generic'].includes(camera.kind)) &&
     ['http', 'https'].includes(camera.protocol) &&

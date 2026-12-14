@@ -112,7 +112,14 @@ export type CameraCapabilities = {
   siren: boolean;
   motion: boolean;
   ai: boolean;
+  zoomRead?: boolean;
+  hybridZoom?: boolean;
+  lightRead?: boolean;
+  lightBrightness?: boolean;
+  lightMode?: boolean;
   focus?: boolean;
+  preciseFocus?: boolean;
+  autoFocus?: boolean;
   presetWrite?: boolean;
   fourDirections?: boolean;
   status?: Partial<Record<CameraCapability, CapabilityStatus>>;
@@ -161,9 +168,12 @@ export type IrLightsInfo = {
 // detection, 3 = schedule). The `state` field is read-only status on several
 // firmwares and cannot be used to switch the light.
 export type WhiteLedState = {
-  enabled: boolean;
+  // Actual lamp state, unknown on devices reporting only a configured mode.
+  enabled?: boolean;
+  supportsSwitch?: boolean;
   brightness?: number;
   mode?: number;
+  modes?: number[];
   supportsModes?: boolean;
   supportsBrightness?: boolean;
 };
@@ -176,6 +186,8 @@ export type SirenConfig = {
 export type AppState = {
   cameras: CameraConfig[];
   activeCameraId: CameraId | null;
+  cleanupWarning?: boolean;
+  backupWarning?: boolean;
   configurationNotice?: 'recovered-from-backup';
 };
 
@@ -189,13 +201,17 @@ export type PtzDirection =
   | 'LeftDown'
   | 'RightDown';
 
+export type PtzResult = ZoomFocusState | 'moveConfirmed';
+
 export type PtzCommand =
   | { kind: 'move'; direction: PtzDirection; speed: number }
   | { kind: 'stop' }
   | { kind: 'zoom'; direction: 'in' | 'out'; speed: number }
   | { kind: 'zoomLevel'; level: 1 | 2 | 3 | 4 }
-  | { kind: 'zoomPosition'; position: number }
+  | { kind: 'zoomPosition'; position: number | 'max' }
   | { kind: 'focus'; direction: 'near' | 'far'; speed: number }
+  | { kind: 'focusPosition'; position: number | 'near' | 'far'; repeatId?: string }
+  | { kind: 'autoFocus' }
   | { kind: 'preset'; presetId: number };
 
 export type ConnectionStatus = {
@@ -216,10 +232,13 @@ export type BridgeHealth = {
   generation: number;
   attempts: number;
   retryInMs?: number;
-  reason?: 'process-exited' | 'port-in-use' | 'permission-denied' | 'launch-failed' | 'restart-failed' | 'stream-invalidated';
+  reason?: 'process-exited' | 'port-in-use' | 'permission-denied' | 'launch-failed' | 'restart-failed' | 'certificate' | 'stream-invalidated';
 };
 
 export type PlaybackSample = {
+  certificate?: 'HTTPS' | 'RTSPS';
+  width?: number;
+  height?: number;
   source: 'player' | 'mjpeg';
   ready: boolean;
   frames: number;

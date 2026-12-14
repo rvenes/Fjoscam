@@ -23,7 +23,7 @@ export function validateCameraInput(input: unknown, options: { requirePassword?:
     } catch { errors.push('RTSPS certificate trust does not match this stream. Inspect the certificate again.'); }
   }
   if (!input.name.trim()) errors.push('Camera name is required.');
-  if (!input.host.trim()) errors.push('IP or host is required.');
+  if (input.kind !== 'generic' && !input.host.trim()) errors.push('IP or host is required.');
   if (input.kind !== 'generic' && !input.username.trim()) errors.push('Username is required.');
   if (input.kind !== 'generic' && options.requirePassword !== false && !input.password) errors.push('Password is required.');
   if (input.kind === 'generic' && options.requireStreamUrl !== false && !input.streamUrl?.trim()) errors.push('Stream URL is required.');
@@ -45,7 +45,12 @@ export function validateCameraInput(input: unknown, options: { requirePassword?:
         errors.push('HTTPS certificate trust does not match this camera address. Inspect the certificate again.');
       }
       if (input.kind === 'panasonic') {
-        for (const path of [input.mjpegPath, input.ptzPath]) cameraPathUrl(input, path || '/');
+        for (const path of [input.mjpegPath, input.ptzPath]) {
+          const url = cameraPathUrl(input, path || '/');
+          if ([...url.searchParams.keys()].some((key) => /password|passwd|pwd|token|secret|auth|key|session|user/i.test(key))) {
+            errors.push('Use the separate camera login fields instead of credentials in the path.');
+          }
+        }
       }
     } catch { errors.push('Camera address or path is invalid. Paths must stay on the configured camera.'); }
   } else if (input.httpsTrust !== undefined) errors.push('HTTPS certificate trust is not used for generic streams.');

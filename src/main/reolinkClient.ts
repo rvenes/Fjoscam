@@ -1,3 +1,4 @@
+import { commandPolicy, isTlsError, shouldFallbackToOnvif } from './reolinkPolicy.js';
 import type {
   CameraChannelStatus,
   CameraDeviceInfo,
@@ -8,13 +9,14 @@ import type {
   IrLightsInfo,
   Preset,
   PtzCommand,
+  PtzResult,
   SirenConfig,
   StreamInfo,
   WhiteLedState,
   ZoomFocusState,
   ZoomRange,
 } from '../shared/types.js';
-import { commandToReolinkOp } from '../shared/ptz.js';
+import { commandToReolinkOp, isHybridZoomRange } from '../shared/ptz.js';
 import { isReolinkCamera } from '../shared/cameraControls.js';
 import { requestBinary, requestJson } from './request.js';
 import type { CameraConfig } from '../shared/types.js';
@@ -88,6 +90,7 @@ export class ReolinkClient {
   private readonly apiOverrides = new Map<string, { key: string; endpoint: Pick<CameraWithSecret, 'protocol' | 'httpPort'> }>();
   private readonly zoomRanges = new Map<string, { key: string; range: ZoomRange; expires: number }>();
   private readonly onvif = new OnvifClient();
+  private readonly findingEndpoint = new Map<string, Promise<void>>();
   private readonly onvifMovement = new Set<string>();
 
   // Do not send Logout with the old trust policy after a save/removal. Retire
@@ -120,7 +123,7 @@ export class ReolinkClient {
   async testConnection(camera: CameraWithSecret): Promise<ConnectionStatus> {
     try {
       const token = await this.getToken(camera);
-      const profile = await this.getProfile(camera, token).catch(() => undefined);
+      const profile = await this.getProfile(camera, token);
       const profileName = (profile?.device?.name || profile?.device?.model)?.trim() || undefined;
       const [presets, cameraName, streams] = await Promise.all([
         profile?.capabilities.presets ? this.getPresets(camera, token).catch(() => []) : Promise.resolve([]),
@@ -207,15 +210,23 @@ export class ReolinkClient {
 
   async getProfile(camera: CameraWithSecret, token?: string): Promise<CameraProfile> {
     const sessionToken = token ?? (await this.getToken(camera));
-    const [ability, device, channels] = await Promise.all([
-      this.getAbility(camera, sessionToken).catch(() => ({})),
-      this.getDeviceInfo(camera, sessionToken).catch(() => ({})),
-      this.getChannelStatus(camera, sessionToken).catch(() => []),
+    const results = await Promise.allSettled([
+      this.getAbility(camera, sessionToken),
+      this.getDeviceInfo(camera, sessionToken),
+      this.getChannelStatus(camera, sessionToken),
     ]);
+    const failures = results.filter((r) => r.status === 'rejected');
+    const fatal = failures.find((r) => isTlsError(r.reason) || isCameraLoginRejection(r.reason));
+    if (fatal) throw fatal.reason;
+    if (failures.length === results.length) throw failures[0].reason;
+    const [a, d, c] = results;
+    const ability = a.status === 'fulfilled' ? a.value : {};
+    const device: CameraDeviceInfo = d.status === 'fulfilled' ? d.value : {};
+    const channels = c.status === 'fulfilled' ? c.value : [];
     return {
       device,
       channels,
-      capabilities: normalizeCapabilities(ability, camera.channel),
+      capabilities: normalizeCapabilities(ability, camera.channel, device.model),
     };
   }
 
@@ -253,7 +264,7 @@ export class ReolinkClient {
     const sessionToken = token ?? (await this.getToken(camera));
     const response = await this.postWithTokenRetry<EncResponse>(
       camera,
-      [{ cmd: 'GetEnc', action: 0, param: { channel: camera.channel } }],
+      [{ cmd: 'GetEnc', action: 0, param: { channel: camera.streamChannel ?? camera.channel } }],
       sessionToken,
     );
     const enc = response[0]?.value?.Enc;
@@ -263,14 +274,19 @@ export class ReolinkClient {
     };
   }
 
-  async sendPtz(camera: CameraWithSecret, command: PtzCommand, current: () => boolean = () => true): Promise<void> {
+  async sendPtz(camera: CameraWithSecret, command: PtzCommand, current: () => boolean = () => true,
+    options?: { zoomKind?: 'hybrid'; focusHeld?: () => boolean }): Promise<void | PtzResult> {
     this.assertCurrentConfiguration(camera);
     // An API success does not establish that an ONVIF movement was stopped.
     // Remember even an uncertain move (e.g. response timed out) for safety.
-    if (command.kind === 'stop' && this.onvifMovement.has(camera.id)) {
-      await this.onvif.sendPtz(camera, command, current);
+    if (this.onvifMovement.has(camera.id)) {
+      await this.onvif.sendPtz(camera, { kind: 'stop' }, () => true);
       this.onvifMovement.delete(camera.id);
-      return;
+      if (command.kind === 'stop' || !current()) return;
+    }
+    if (command.kind === 'autoFocus') return this.autoFocus(camera, current);
+    if (command.kind === 'focusPosition') {
+      return this.setFocusPosition(camera, command.position, current, options?.focusHeld);
     }
     if (command.kind === 'zoomLevel') {
       const active = this.operationCurrent(camera, current);
@@ -280,8 +296,7 @@ export class ReolinkClient {
       return;
     }
     if (command.kind === 'zoomPosition') {
-      await this.setZoomPosition(camera, command.position, current);
-      return;
+      return this.setZoomPosition(camera, command.position, current, options?.zoomKind);
     }
 
     const op = commandToReolinkOp(command);
@@ -299,6 +314,7 @@ export class ReolinkClient {
       const token = await this.getToken(camera);
       if (!current()) return;
       await this.postWithTokenRetry(camera, [{ cmd: 'PtzCtrl', action: 0, param }], token, current);
+      if (command.kind === 'move') return 'moveConfirmed';
     } catch (error) {
       if (!current()) return;
       if (!shouldFallbackToOnvif(error)) throw error;
@@ -306,8 +322,9 @@ export class ReolinkClient {
       if (camera.allowInsecureOnvif !== true) {
         throw new Error('Reolink PTZ failed. Unencrypted ONVIF fallback is disabled; enable it in camera settings only on a trusted local network.');
       }
-      if (['move', 'zoom', 'preset'].includes(command.kind)) this.onvifMovement.add(camera.id);
-      await this.onvif.sendPtz(camera, command, current);
+      if (command.kind === 'preset') throw new Error('No verified ONVIF preset mapping. Reconnect the Reolink API.');
+      if (['move', 'zoom'].includes(command.kind)) this.onvifMovement.add(camera.id);
+      return this.onvif.sendPtz(camera, command, current);
     }
   }
 
@@ -343,12 +360,83 @@ export class ReolinkClient {
     return state;
   }
 
-  // Moves the optical zoom to an absolute position (clamped to the camera's own
-  // range) and waits for the motor to settle so the caller gets the real end position.
-  async setZoomPosition(camera: CameraWithSecret, position: number, current: () => boolean = () => true): Promise<ZoomFocusState> {
+  private async autoFocus(camera: CameraWithSecret, current: () => boolean): Promise<ZoomFocusState> {
+    const active = this.operationCurrent(camera, current);
+    const token = await this.getToken(camera);
+    const [config] = await this.postWithTokenRetry<{ AutoFocus?: { disable?: number } }>(
+      camera, [{ cmd: 'GetAutoFocus', action: 0, param: { channel: camera.channel } }], token, active,
+    );
+    const disabled = config.value?.AutoFocus?.disable;
+    if (disabled === 1) throw new Error('Enable Auto Focus in the camera settings first.');
+    if (disabled !== 0) throw new Error('Could not confirm the camera autofocus setting.');
+
+    // Re-issuing the live ZoomPos triggers a full lens scan on both supported
+    // RLC models. Never guess a target, change settings or nudge the zoom.
+    let lens = await this.getZoomFocus(camera, active);
+    // A slow action:1 read can fall back to a position-only action:0 response.
+    // Ask once more for live limits before committing to any lens movement.
+    if (lens.zoom === undefined || !lens.zoomRange || !lens.focusRange) {
+      await sleep(350);
+      if (!active()) throw new Error('Camera command was cancelled.');
+      lens = await this.getZoomFocus(camera, active);
+    }
+    const { zoom, zoomRange, focusRange } = lens;
+    if (zoom === undefined || !zoomRange || !focusRange || zoom < zoomRange.min || zoom > zoomRange.max) {
+      throw new Error('Camera zoom position or lens range unavailable.');
+    }
+    await this.startZoomFocus(camera, 'ZoomPos', zoom, active);
+
+    // The lens can pause mid-scan and fine-tune again around 8–10 seconds.
+    const start = Date.now();
+    let previous: number | undefined;
+    let stable = 0;
+    while (Date.now() - start < 20_000) {
+      await sleep(800);
+      if (!active()) throw new Error('Camera command was cancelled.');
+      const actual = await this.getZoomFocus(camera, active);
+      if (actual.zoom !== zoom) throw new Error('Could not confirm the original zoom during autofocus.');
+      if (actual.focus === undefined || actual.focus < focusRange.min || actual.focus > focusRange.max) {
+        throw new Error('Camera focus position unavailable.');
+      }
+      stable = actual.focus === previous ? stable + 1 : 1;
+      previous = actual.focus;
+      if (Date.now() - start >= 10_000 && stable >= 3) return actual;
+    }
+    throw new Error('Focus did not settle. Check the image and try again.');
+  }
+
+  // Always calculate a step from the lens, not a possibly stale slider position.
+  // A delayed or lost reply must never turn this into a timed motor movement.
+  private async setFocusPosition(camera: CameraWithSecret, position: number | 'near' | 'far',
+    current: () => boolean, focusHeld?: () => boolean): Promise<ZoomFocusState> {
+    const active = this.operationCurrent(camera, current);
+    const before = await this.getZoomFocus(camera, active);
+    const { focus, focusRange: range } = before;
+    if (!range || focus === undefined || focus < range.min || focus > range.max) {
+      throw new Error('Camera focus position or range unavailable.');
+    }
+    const target = position === 'near' ? Math.max(range.min, focus - 1)
+      : position === 'far' ? Math.min(range.max, focus + 1) : position;
+    if (!Number.isSafeInteger(target) || target < range.min || target > range.max) {
+      throw new Error('Focus target outside camera range.');
+    }
+    if (focus === target) return before;
+    if (!await this.startZoomFocus(camera, 'FocusPos', target, active, focusHeld)) return before;
+    for (const delay of [200, 450, 850]) {
+      await sleep(delay);
+      if (!active()) throw new Error('Camera command was cancelled.');
+      const actual = await this.getZoomFocus(camera, active);
+      if (actual.focus === target) return actual;
+    }
+    throw new Error('Camera did not confirm the requested focus position.');
+  }
+
+  // Hybrid zoom must never fall back to the legacy optical range of 0–34.
+  async setZoomPosition(camera: CameraWithSecret, position: number | 'max', current: () => boolean = () => true, zoomKind?: 'hybrid'): Promise<ZoomFocusState> {
     const active = this.operationCurrent(camera, current);
     const range = await this.getZoomRange(camera, active);
-    const target = clampZoomPosition(position, range);
+    if (zoomKind === 'hybrid' && !isHybridZoomRange(range)) throw new Error('Hybrid zoom range unavailable. Refresh the camera.');
+    const target = position === 'max' ? range.max : clampZoomPosition(position, range);
     await this.startZoomFocus(camera, 'ZoomPos', target, active);
     return this.waitForZoomToSettle(camera, target, active);
   }
@@ -429,23 +517,31 @@ export class ReolinkClient {
 
   async getWhiteLed(camera: CameraWithSecret): Promise<WhiteLedState> {
     const token = await this.getToken(camera);
-    const response = await this.postWithTokenRetry<WhiteLedResponse>(
-      camera,
-      [{ cmd: 'GetWhiteLed', action: 0, param: { channel: camera.channel } }],
-      token,
+    const read = (action: 0 | 1) => this.postWithTokenRetry<WhiteLedResponse>(
+      camera, [{ cmd: 'GetWhiteLed', action, param: { channel: camera.channel } }], token,
     );
-    return normalizeWhiteLed(response[0]?.value?.WhiteLed);
+    const response = await read(1).catch(error => {
+      // Legacy firmware may only support reading the current state without ranges.
+      if (!(error instanceof ReolinkApiError) || error.abilityDenied || isCameraLoginRejection(error)) throw error;
+      return read(0);
+    });
+    const value = response[0]?.value?.WhiteLed;
+    const state = normalizeWhiteLed(value);
+    if (state.mode === undefined && state.enabled === undefined) {
+      throw new Error('Missing spotlight state.');
+    }
+    const range: unknown = response[0]?.range?.WhiteLed?.mode;
+    if (state.supportsModes) {
+      state.modes = Array.isArray(range) ? range.filter((mode) => [0, 1, 3].includes(mode)) : [];
+    }
+    return state;
   }
 
   async setWhiteLed(camera: CameraWithSecret, options: { mode?: number; enabled?: boolean; brightness?: number }): Promise<void> {
     const token = await this.getToken(camera);
     const whiteLed: Record<string, unknown> = { channel: camera.channel };
-    if (options.mode !== undefined) {
-      whiteLed.mode = options.mode;
-      whiteLed.state = options.mode === 0 ? 0 : 1;
-    } else if (options.enabled !== undefined) {
-      whiteLed.state = options.enabled ? 1 : 0;
-    }
+    if (options.mode !== undefined) whiteLed.mode = options.mode;
+    if (options.enabled !== undefined) whiteLed.state = options.enabled ? 1 : 0;
     if (options.brightness !== undefined) whiteLed.bright = clampBrightness(options.brightness);
     try {
       await this.postWithTokenRetry(
@@ -581,6 +677,15 @@ export class ReolinkClient {
     token: string,
     current: () => boolean = () => true,
   ): Promise<ReolinkEnvelope<T>> {
+    const policy = commandPolicy(body[0].cmd, (body[0].param as { op?: string })?.op);
+    if (!policy.retryToken) {
+      try { return await this.post<T>(camera, body, token, current); }
+      catch (error) {
+        const key = sessionKey(camera);
+        if (isCameraAuthenticationError(error) && this.sessions.get(key)?.token === token) this.sessions.delete(key);
+        throw error;
+      }
+    }
     return this.withTokenRetry(camera, token, (sessionToken) => this.post<T>(camera, body, sessionToken, current), current);
   }
 
@@ -649,10 +754,14 @@ export class ReolinkClient {
     return payload;
   }
 
-  private async startZoomFocus(camera: CameraWithSecret, op: 'ZoomPos' | 'FocusPos', pos: number, current: () => boolean): Promise<void> {
+  private async startZoomFocus(camera: CameraWithSecret, op: 'ZoomPos' | 'FocusPos', pos: number,
+    current: () => boolean, focusHeld?: () => boolean): Promise<boolean> {
     const active = this.operationCurrent(camera, current);
     if (!active()) throw new Error('Camera command was cancelled.');
     const token = await this.getToken(camera);
+    // Release can arrive during the position read or token refresh. Once sent,
+    // finish confirming the absolute target even if the button is released.
+    if (focusHeld && !focusHeld()) return false;
     try {
       await this.postWithTokenRetry(
         camera,
@@ -660,6 +769,7 @@ export class ReolinkClient {
         token,
         active,
       );
+      return true;
     } catch (error) {
       if (isAbilityError(error)) {
         throw new Error('Kameraet krev admin-brukar for direkte zoom/fokus-nivå.');
@@ -677,30 +787,65 @@ export class ReolinkClient {
     return url;
   }
 
-  private async requestApi<T>(camera: CameraWithSecret, url: URL, body: unknown, current: () => boolean = () => true): Promise<T> {
+  private async requestApi<T>(camera: CameraWithSecret, url: URL, body: Array<{ cmd: string; param?: unknown }>, current: () => boolean): Promise<T> {
+    const policy = commandPolicy(body[0].cmd, (body[0].param as { op?: string })?.op);
+    const key = endpointConfigKey(camera);
+    const revision = this.configurationRevisions.get(camera.id);
+    const deadline = Date.now() + 10_000;
+    const check = () => {
+      this.assertCurrentConfiguration(camera);
+      if (revision !== this.configurationRevisions.get(camera.id) || !current()) throw new Error('Camera command was cancelled.');
+    };
+    const send = async (target: URL) => {
+      check();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('Camera request timed out.');
+      const result = await requestJson<T>(target, body, policy.redirects, camera.httpsTrust, Math.min(6000, remaining));
+      assertApiResponse(result);
+      if (result[0].cmd !== undefined && result[0].cmd !== body[0].cmd) throw new Error('Unexpected camera command response.');
+      return result as T;
+    };
     try {
-      return await requestJson<T>(url, body, 2, camera.httpsTrust);
+      return await send(url);
     } catch (error) {
-      if (!isRetryableEndpointError(error)) throw error;
-
-      let lastError = error;
-      for (const endpoint of apiFallbacks(camera)) {
-        this.assertCurrentConfiguration(camera);
-        if (!current()) throw new Error('Camera command was cancelled.');
-        if (`${endpoint.protocol}:${endpoint.httpPort}` === endpointKeyFromUrl(url)) continue;
-
-        this.apiOverrides.set(camera.id, { key: endpointConfigKey(camera), endpoint });
-        const fallbackUrl = this.apiUrl(camera, url.searchParams.get('cmd') ?? '', url.searchParams.get('token') ?? undefined);
-        try {
-          return await requestJson<T>(fallbackUrl, body, 2, camera.httpsTrust);
-        } catch (fallbackError) {
-          lastError = fallbackError;
-          if (!isRetryableEndpointError(fallbackError)) break;
-        }
+      if (policy.singleAction && !(error instanceof ReolinkApiError) && !isCameraLoginRejection(error) && !isTlsError(error)) {
+        throw new Error('Camera command outcome unknown. Check the camera before trying again.');
       }
-
-      if (this.apiOverrides.get(camera.id)?.key === endpointConfigKey(camera)) this.apiOverrides.delete(camera.id);
-      throw lastError;
+      if (!policy.discover || !policy.canProbe(error)) throw error;
+      check();
+      const pending = this.findingEndpoint.get(key);
+      if (pending) {
+        await pending;
+        return send(this.apiUrl(camera, body[0].cmd, url.searchParams.get('token') ?? undefined));
+      }
+      // Test candidates privately. Other reads wait for a validated response.
+      const probe = async () => {
+        let lastError = error;
+        for (const { protocol, httpPort } of [camera, ...apiFallbacks(camera)]) {
+          if (protocol + ':' + httpPort === endpointKeyFromUrl(url)) continue;
+          const candidate = new URL(url.pathname + url.search, protocol + '://' + camera.host + ':' + httpPort);
+          try {
+            const result = await send(candidate);
+            check();
+            if (body[0].cmd === 'Login' && !(result as ReolinkEnvelope<{ Token?: { name?: string } }>)[0].value?.Token?.name?.trim()) {
+              throw new Error('Invalid camera login response.');
+            }
+            this.apiOverrides.set(camera.id, { key, endpoint: { protocol, httpPort } });
+            return result;
+          } catch (failure) {
+            lastError = failure;
+            if (!policy.canProbe(failure)) break;
+          }
+        }
+        check();
+        this.apiOverrides.delete(camera.id);
+        throw lastError;
+      };
+      const result = probe();
+      const done = result.then(() => {});
+      this.findingEndpoint.set(key, done);
+      try { await done; return await result; }
+      finally { if (this.findingEndpoint.get(key) === done) this.findingEndpoint.delete(key); }
     }
   }
 }
@@ -790,29 +935,10 @@ function apiFallbacks(camera: CameraWithSecret): Array<Pick<CameraWithSecret, 'p
   );
 }
 
-function isRetryableEndpointError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  const code = 'code' in error ? (error as Error & { code?: unknown }).code : undefined;
-  return (
-    code === 'ECONNREFUSED' ||
-    code === 'EPROTO' ||
-    code === 'ECONNRESET' ||
-    /WRONG_VERSION_NUMBER|non-JSON response|Bad Request|socket hang up|timed out/i.test(error.message)
-  );
-}
-
 function endpointKeyFromUrl(url: URL): string {
   const protocol = url.protocol.replace(':', '') as 'http' | 'https';
   const port = Number(url.port || (protocol === 'https' ? 443 : 80));
   return `${protocol}:${port}`;
-}
-
-function shouldFallbackToOnvif(error: unknown): boolean {
-  if (isCameraLoginRejection(error) || isAbilityError(error)) return false;
-  return (
-    isRetryableEndpointError(error) ||
-    (error instanceof Error && /timed out|ECONNRESET|ECONNREFUSED|Camera HTTP 40[134]|Camera HTTP 50|set config failed|Reolink API rejected request/i.test(error.message))
-  );
 }
 
 function isAbilityError(error: unknown): boolean {
@@ -844,7 +970,7 @@ export function parseIrLights(item?: { value?: IrLightsResponse; range?: IrLight
         .filter((option): option is IrLightMode => option !== undefined)
     : [];
   if (mode === undefined && options.length === 0) return undefined;
-  return { mode, options: options.length > 0 ? [...new Set(options)] : ['auto', 'on', 'off'] };
+  return { mode, options: options.length > 0 ? [...new Set(options)] : mode ? [mode] : [] };
 }
 
 export function normalizeWhiteLed(value?: WhiteLedResponse['WhiteLed']): WhiteLedState {
@@ -853,12 +979,12 @@ export function normalizeWhiteLed(value?: WhiteLedResponse['WhiteLed']): WhiteLe
   const rawMode = typeof value?.mode === 'number' ? value.mode
     : typeof value?.mode === 'string' && /^\d+$/.test(value.mode) ? Number(value.mode) : undefined;
   const mode = rawMode !== undefined && Number.isSafeInteger(rawMode) && rawMode >= 0 ? rawMode : undefined;
+  const state = typeof value?.state === 'string' ? value.state.toLowerCase() : value?.state;
+  const enabled = state === 1 || state === '1' || state === 'on' ? true
+    : state === 0 || state === '0' || state === 'off' ? false : undefined;
   return {
-    // `mode` is the actual configuration; `state` is only a status field on
-    // several firmwares. mode 0 = off, 1 = auto at night, 3 = schedule.
-    enabled: mode !== undefined
-      ? mode !== 0
-      : value?.state === 1 || value?.state === 'On' || value?.state === 'on',
+    enabled,
+    supportsSwitch: enabled !== undefined,
     brightness,
     mode,
     supportsModes: mode !== undefined,

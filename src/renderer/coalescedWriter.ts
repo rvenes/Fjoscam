@@ -1,9 +1,9 @@
-type Result = { current: () => boolean; success: () => void; error: (error: unknown) => void };
+type Result<R> = { current: () => boolean; success: (value: R) => void; error: (error: unknown) => void };
 
 // One write in flight and one merged pending patch. Timers belong to this
 // camera view; closing it drops unsent work without claiming to cancel HTTP.
-export function coalescedWriter<T extends object>(write: (patch: T) => Promise<void>) {
-  type Job = { patch: T; result: Result; revision: number };
+export function coalescedWriter<T extends object, R = void>(write: (patch: T) => Promise<R>) {
+  type Job = { patch: T; result: Result<R>; revision: number };
   let pending: Job | undefined;
   const queued = (): Job | undefined => pending;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -16,8 +16,8 @@ export function coalescedWriter<T extends object>(write: (patch: T) => Promise<v
     if (!job.result.current()) return;
     running = true;
     try {
-      await write(job.patch);
-      if (job.revision === revision && job.result.current()) job.result.success();
+      const value = await write(job.patch);
+      if (job.revision === revision && job.result.current()) job.result.success(value);
     } catch (error) {
       // If a newer explicit edit is waiting, carry forward the unacknowledged
       // fields too. Do not automatically retry a failed final write.
@@ -30,7 +30,7 @@ export function coalescedWriter<T extends object>(write: (patch: T) => Promise<v
     }
   }
   return {
-    push(patch: T, result: Result, delay = 0) {
+    push(patch: T, result: Result<R>, delay = 0) {
       pending = { patch: { ...pending?.patch, ...patch }, result, revision: ++revision };
       clearTimeout(timer);
       timer = undefined;

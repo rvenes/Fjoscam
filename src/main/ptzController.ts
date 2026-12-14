@@ -1,4 +1,4 @@
-import type { PtzCommand } from '../shared/types.js';
+import type { PtzCommand, PtzResult } from '../shared/types.js';
 
 type Entry = { generation: number; pending: Promise<void>; watchdog?: ReturnType<typeof setTimeout> };
 
@@ -9,12 +9,12 @@ export class PtzController {
   private closed = false;
   private readonly paused = new Map<string, { stop: Promise<void> }>();
 
-  constructor(private readonly deliver: (id: string, command: PtzCommand, current: () => boolean) => Promise<void>) {}
+  constructor(private readonly deliver: (id: string, command: PtzCommand, current: () => boolean) => Promise<void | PtzResult>) {}
 
-  send(id: string, command: PtzCommand): Promise<void> {
+  send(id: string, command: PtzCommand, onResult?: (value: PtzResult) => void): Promise<void> {
     const pause = this.paused.get(id);
     if (pause) return command.kind === 'stop' ? pause.stop : Promise.reject(new Error('Camera settings are being updated. Retry PTZ after saving.'));
-    return this.enqueue(id, command);
+    return this.enqueue(id, command, onResult);
   }
 
   // Block new moves, drain/cancel old work and attempt Stop using the OLD
@@ -31,7 +31,7 @@ export class PtzController {
     } finally { this.paused.delete(id); }
   }
 
-  private enqueue(id: string, command: PtzCommand): Promise<void> {
+  private enqueue(id: string, command: PtzCommand, onResult?: (value: PtzResult) => void): Promise<void> {
     if (this.closed && command.kind !== 'stop') return Promise.reject(new Error('PTZ is shutting down.'));
     let entry = this.entries.get(id);
     if (!entry) {
@@ -40,17 +40,31 @@ export class PtzController {
     }
     const state = entry;
     const generation = ++state.generation;
-    clearTimeout(state.watchdog);
-    state.watchdog = undefined;
+
     const current = () => command.kind === 'stop' || (!this.closed && generation === state.generation);
     const pending = state.pending.catch(() => undefined).then(async () => {
       if (!current()) return;
+      if (command.kind === 'stop' || state.watchdog) {
+        clearTimeout(state.watchdog);
+        state.watchdog = undefined;
+        // Never replace an active hold with a preset or a different transport.
+        const stop = () => this.deliver(id, { kind: 'stop' }, () => true);
+        try { await stop(); }
+        catch {
+          try { await stop(); }
+          catch { throw new Error('Camera Stop not confirmed. Check the camera immediately.'); }
+        }
+        if (command.kind === 'stop' || !current()) return;
+      }
       if (['move', 'zoom', 'focus'].includes(command.kind)) {
         // Last-resort bound if the renderer crashes or loses its release event.
         state.watchdog = setTimeout(() => { void this.send(id, { kind: 'stop' }).catch(() => undefined); }, 30_000);
         state.watchdog.unref();
       }
-      await this.deliver(id, command, current);
+      const result = await this.deliver(id, command, current);
+      // Stop may already be queued when a move is acknowledged. Report the
+      // actual delivery, but still discard stale lens readings.
+      if (result && (result === 'moveConfirmed' || current())) onResult?.(result);
     });
     state.pending = pending.finally(() => {
       if (command.kind === 'stop' && generation === state.generation && this.entries.get(id) === state) this.entries.delete(id);

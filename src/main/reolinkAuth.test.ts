@@ -30,6 +30,29 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('bounded Reolink authentication recovery', () => {
+  it('stops the exact ONVIF movement before a successful API move and stops that move via API', async () => {
+    const client = new ReolinkClient();
+    const input = { ...camera, allowInsecureOnvif: true };
+    const commands: string[] = [];
+    vi.spyOn(OnvifClient.prototype, 'sendPtz').mockImplementation(async (_cam, cmd) => { commands.push('onvif-' + cmd.kind); });
+    vi.mocked(requestJson).mockReset().mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'ECONNREFUSED' }))
+      .mockResolvedValueOnce(login('restored')).mockImplementation(async (_url, body) => {
+        commands.push('api-' + (body as Array<{param: {op: string}}>)[0].param.op);
+        return [{ code: 0 }];
+      });
+    const move = { kind: 'move', direction: 'Left', speed: 10 } as const;
+    await client.sendPtz(input, move);
+    await client.sendPtz(input, move);
+    await client.sendPtz(input, { kind: 'stop' });
+    expect(commands).toEqual(['onvif-move', 'onvif-stop', 'api-Left', 'api-Stop']);
+  });
+  it('does not guess a preset token when the API is down', async () => {
+    const client = new ReolinkClient();
+    vi.spyOn(client, 'getToken').mockRejectedValue(Object.assign(new Error('offline'), { code: 'ECONNREFUSED' }));
+    const fallback = vi.spyOn(OnvifClient.prototype, 'sendPtz').mockResolvedValue();
+    await expect(client.sendPtz({ ...camera, allowInsecureOnvif: true }, { kind: 'preset', presetId: 2 })).rejects.toThrow('mapping');
+    expect(fallback).not.toHaveBeenCalled();
+  });
   it.each(['panasonic', 'generic'] as const)('rejects %s at the adapter boundary before login or camera control', async (kind) => {
     const client = new ReolinkClient(); const other = { ...camera, kind };
     await expect(client.getToken(other)).rejects.toThrow('does not support');
@@ -164,19 +187,14 @@ describe('bounded Reolink authentication recovery', () => {
     expect(requestJson).toHaveBeenCalledTimes(2);
   });
 
-  it('does not replay PTZ or invoke ONVIF after Stop invalidates a refresh', async () => {
+  it('does not replay PTZ or invoke ONVIF after a token rejection', async () => {
     const client = new ReolinkClient();
     const input = { ...camera, allowInsecureOnvif: true };
     await client.getToken(input);
-    const pending = deferred<unknown>();
-    vi.mocked(requestJson).mockResolvedValueOnce(rejected(-6)).mockReturnValueOnce(pending.promise);
+    vi.mocked(requestJson).mockResolvedValueOnce(rejected(-6));
     const onvif = vi.spyOn(OnvifClient.prototype, 'sendPtz').mockResolvedValue();
-    let current = true;
-    const move = client.sendPtz(input, { kind: 'move', direction: 'Left', speed: 10 }, () => current);
-    await vi.waitFor(() => expect(requestJson).toHaveBeenCalledTimes(3));
-    current = false;
-    pending.resolve(login('unused-token'));
-    await move;
+    await expect(client.sendPtz(input, { kind: 'move', direction: 'Left', speed: 10 })).rejects.toThrow('login required');
+    expect(requestJson).toHaveBeenCalledTimes(2);
     expect(onvif).not.toHaveBeenCalled();
     expect(vi.mocked(requestJson).mock.calls.filter(([, body]) => (body as Array<{ cmd: string }>)[0].cmd === 'PtzCtrl')).toHaveLength(1);
   });

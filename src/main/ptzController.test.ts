@@ -4,6 +4,32 @@ import { PtzController } from './ptzController.js';
 
 afterEach(() => vi.useRealTimers());
 describe('PTZ ordering and safety', () => {
+  it('reports an acknowledged move even when Stop is queued, but never a skipped move', async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const controller = new PtzController(async (_id, command) => {
+      if (command.kind === 'move') { await gate; return 'moveConfirmed' as const; }
+    });
+    const delivered = vi.fn();
+    const first = controller.send('A', { kind: 'move', direction: 'Left', speed: 1 }, delivered);
+    await new Promise(resolve => setImmediate(resolve));
+    const skipped = controller.send('A', { kind: 'move', direction: 'Up', speed: 1 }, delivered);
+    const stop = controller.send('A', { kind: 'stop' });
+    finish();
+    await Promise.all([first, skipped, stop]);
+    expect(delivered).toHaveBeenCalledExactlyOnceWith('moveConfirmed');
+  });
+  it('stops a held focus before a preset and retries only Stop on a lost reply', async () => {
+    const calls: string[] = [];
+    const controller = new PtzController(async (_id, command) => {
+      calls.push(command.kind);
+      if (calls.length === 2) throw new Error('lost');
+    });
+    await controller.send('A', { kind: 'focus', direction: 'near', speed: 5 });
+    await controller.send('A', { kind: 'preset', presetId: 2 });
+    expect(calls).toEqual(['focus', 'stop', 'stop', 'preset']);
+    await controller.shutdown();
+  });
   it('cancels queued movement and delivers stop after the in-flight move', async () => {
     let release!: () => void;
     let started!: () => void;

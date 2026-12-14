@@ -44,6 +44,30 @@ function cameraInput(name: string): CameraInput {
 }
 
 describe('CameraStore persistence', () => {
+  it.each([{ host: 'camera.test' }, { username: 'another' }, { httpPort: 8080 }, { rtspPort: 8554 },
+    { protocol: 'https' as const }, { allowInsecureOnvif: true }])('requires fresh credentials for %j', async (change) => {
+    const input = cameraInput('alias');
+    const id = (await store.saveCamera(input)).activeCameraId!;
+    await expect(store.saveCamera({ ...input, ...change, password: '' }, id)).rejects.toThrow('password again');
+    expect(await store.getCameraWithSecret(id)).toMatchObject(input);
+  });
+  it('never sends unknown stored fields to the renderer', async () => {
+    await store.saveCamera(cameraInput('Test'));
+    const path = join(dir, 'cameras.json');
+    const data = JSON.parse(await readFile(path, 'utf8'));
+    data.cameras[0].privateField = 'private-marker';
+    await writeFile(path, JSON.stringify(data));
+    expect(JSON.stringify(await store.getState())).not.toContain('private-marker');
+  });
+  it('recovers a missing encrypted stream from the first backup without rotating the damaged file', async () => {
+    const state = await store.saveCamera({ ...cameraInput('Generic'), kind: 'generic', streamUrl: 'rtsp://camera.test/view' });
+    const path = join(dir, 'cameras.json');
+    const data = JSON.parse(await readFile(path, 'utf8'));
+    data.encryptedStreamUrls = {};
+    await writeFile(path, JSON.stringify(data));
+    expect((await store.getState()).configurationNotice).toEqual('recovered-from-backup');
+    expect((await store.getCameraWithSecret(state.activeCameraId!)).streamUrl).toBe('rtsp://camera.test/view');
+  });
   let dir: string;
   let store: CameraStore;
 
@@ -181,7 +205,7 @@ describe('CameraStore persistence', () => {
     const input = cameraInput('ONVIF');
     const id = (await store.saveCamera(input)).cameras[0].id;
     expect((await store.getState()).cameras[0].allowInsecureOnvif).toBe(false);
-    await store.saveCamera({ ...input, password: '', allowInsecureOnvif: true, onvifPort: 8888 }, id);
+    await store.saveCamera({ ...input, password: 'secret', allowInsecureOnvif: true, onvifPort: 8888 }, id);
     const reopened = new CameraStore(dir);
     expect((await reopened.getCameraWithSecret(id))).toMatchObject({ allowInsecureOnvif: true, onvifPort: 8888, password: 'secret' });
     await reopened.saveCamera({ ...input, password: '', allowInsecureOnvif: false, onvifPort: 8888 }, id);

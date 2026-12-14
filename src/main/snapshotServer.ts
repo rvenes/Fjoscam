@@ -1,3 +1,5 @@
+import { isCameraLoginRejection } from './cameraErrors.js';
+import { isTlsError } from './reolinkPolicy.js';
 import { createServer, type Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { logToFile } from './logging.js';
@@ -9,14 +11,44 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isReolinkCamera } from '../shared/cameraControls.js';
 import type { CameraWithSecret, ConnectionStatus, PlaybackSample } from '../shared/types.js';
 
+type MjpegView = { cameraId: string; responses: Set<() => void> };
+
 export class SnapshotServer {
   private server: Server | null = null;
   private port: number | null = null;
   private readonly authorization = `Bearer ${randomBytes(32).toString('hex')}`;
-  private readonly health = new Map<string, { frames: number; last: number | null; ended: boolean }>();
+  private readonly health = new Map<string, { frames: number; last: number | null; ended: boolean; certificate?: "HTTPS" }>();
+  private readonly pendingFrames = new Map<string, {
+    promise: ReturnType<ReolinkClient['getSnapshot']>; controller: AbortController; readers: number;
+  }>();
+  // A browser can keep an MJPEG request alive after its <img> disappears.
+  // Each view owns its URL, even across a rapid reopen of the same camera.
+  private readonly mjpegViews = new Map<string, MjpegView>();
   private readonly activeResponses = new Map<string, Set<() => void>>();
 
   constructor(private readonly store: CameraStore, private readonly reolink: ReolinkClient) {}
+
+  private async sharedFrame(camera: CameraWithSecret, signal: AbortSignal) {
+    let frame = this.pendingFrames.get(camera.id);
+    if (!frame || frame.controller.signal.aborted) {
+      const controller = new AbortController();
+      const promise = this.reolink.getSnapshot(camera, controller.signal);
+      frame = { promise, controller, readers: 0 };
+      this.pendingFrames.set(camera.id, frame);
+    }
+    const owned = frame;
+    owned.readers++;
+    const release = () => {
+      if (--owned.readers === 0) owned.controller.abort();
+    };
+    signal.addEventListener('abort', release, { once: true });
+    try { return await owned.promise; }
+    finally {
+      signal.removeEventListener('abort', release);
+      if (!signal.aborted) owned.readers--;
+      if (this.pendingFrames.get(camera.id) === owned) this.pendingFrames.delete(camera.id);
+    }
+  }
 
   async start(): Promise<number> {
     if (this.port) return this.port;
@@ -25,11 +57,13 @@ export class SnapshotServer {
       let closed = false;
       const abort = new AbortController();
       let cameraId: string | undefined;
-      let sample: { frames: number; last: number | null; ended: boolean } | undefined;
+      let view: MjpegView | undefined;
+      let sample: { frames: number; last: number | null; ended: boolean; certificate?: "HTTPS" } | undefined;
       const close = () => {
         if (closed) return;
         closed = true;
         if (sample) sample.ended = true;
+        view?.responses.delete(close);
         abort.abort();
         response.destroy();
         if (cameraId !== undefined) {
@@ -57,7 +91,16 @@ export class SnapshotServer {
           return;
         }
 
-        cameraId = decodeURIComponent(match[1]);
+        if (mjpegMatch) {
+          // Check again at request time, before looking up credentials. A GET
+          // already authorised by Electron may arrive after Disconnect.
+          view = this.mjpegViews.get(this.mjpegUrl(mjpegMatch[1]));
+          if (!view) { response.writeHead(410).end(); return; }
+          view.responses.add(close);
+          cameraId = view.cameraId;
+        } else {
+          cameraId = decodeURIComponent(match[1]);
+        }
         const active = this.activeResponses.get(cameraId) ?? new Set<() => void>();
         active.add(close);
         this.activeResponses.set(cameraId, active);
@@ -85,7 +128,7 @@ export class SnapshotServer {
               pragma: 'no-cache',
               connection: 'close',
             });
-            void logSnapshot(`panasonic mjpeg proxy ${camera.host} content-type=${upstreamContentType ?? 'missing'}`);
+            void logSnapshot("Panasonic MJPEG connected.");
             pipePanasonicMjpeg(upstream, response, upstreamContentType, frameSent);
             return;
           }
@@ -96,24 +139,29 @@ export class SnapshotServer {
             connection: 'close',
           });
 
+          let retryDelay = 500;
           while (!closed) {
             try {
-              const frame = await this.reolink.getSnapshot(camera, abort.signal);
+              const frame = await this.sharedFrame(camera, abort.signal);
               if (closed) break;
               validateSnapshotFrame(frame);
               if (!writeMjpegFrame(response, 'fjoscam', frame.bytes, frame.contentType)) await waitForDrain(response);
+              retryDelay = 500;
               if (!closed) frameSent();
-            } catch {
-              if (closed) break;
-              await sleep(500, abort.signal);
+            } catch (error) {
+              if (isTlsError(error)) { sample.certificate = 'HTTPS'; break; }
+              if (closed || isCameraLoginRejection(error)) break;
+              await sleep(retryDelay, abort.signal);
+              retryDelay = Math.min(8000, retryDelay * 2);
+              continue;
             }
-            await sleep(180, abort.signal);
+            if (!closed) await sleep(180, abort.signal);
           }
-          response.end();
+          if (!closed) response.end();
           return;
         }
 
-        const cameraResponse = await this.reolink.getSnapshot(camera, abort.signal);
+        const cameraResponse = await this.sharedFrame(camera, abort.signal);
         if (closed) return;
         validateSnapshotFrame(cameraResponse);
 
@@ -122,7 +170,8 @@ export class SnapshotServer {
           'cache-control': 'no-store',
         });
         response.end(cameraResponse.bytes);
-      } catch {
+      } catch (error) {
+        if (sample && isTlsError(error)) sample.certificate = 'HTTPS';
         if (closed) return;
         void logSnapshot('Snapshot request failed.');
         try {
@@ -164,16 +213,30 @@ export class SnapshotServer {
     if (this.ownsUrl(value) && method === 'GET' && /^\/(snapshot|mjpeg)\/[^/]+$/.test(new URL(value).pathname)) return this.authorization;
   }
 
+  private mjpegUrl(viewId: string): string {
+    return 'http://127.0.0.1:' + this.port + '/mjpeg/' + viewId;
+  }
+
   getMjpegUrl(cameraId: string): string {
     if (!this.port) throw new Error('Snapshot server is not running.');
-    return `http://127.0.0.1:${this.port}/mjpeg/${encodeURIComponent(cameraId)}`;
+    if (this.mjpegViews.size >= 64) throw new Error('Too many MJPEG views.');
+    const url = this.mjpegUrl(randomBytes(16).toString('hex'));
+    this.mjpegViews.set(url, { cameraId, responses: new Set() });
+    return url;
+  }
+
+  releaseMjpeg(url: string): void {
+    const view = this.mjpegViews.get(url);
+    if (!view) return;
+    this.mjpegViews.delete(url);
+    for (const close of view.responses) close();
   }
 
   getPlaybackHealth(value: string): PlaybackSample {
     const url = new URL(value);
     if (!this.playbackAuthorization(value, 'GET') || !url.pathname.startsWith('/mjpeg/')) throw new Error('Invalid playback target.');
     const sample = this.health.get(url.pathname + url.search);
-    return { source: 'mjpeg', ready: !!sample, frames: sample?.frames ?? 0,
+    return { source: 'mjpeg', ...(sample?.certificate ? { certificate: sample.certificate } : {}), ready: !!sample, frames: sample?.frames ?? 0,
       frameAgeMs: sample?.last == null ? null : Math.max(0, Date.now() - sample.last),
       ended: sample?.ended ?? false, mediaError: false };
   }
@@ -214,10 +277,14 @@ export class SnapshotServer {
   }
 
   invalidateCamera(id: string): void {
+    for (const [url, view] of this.mjpegViews) {
+      if (view.cameraId === id) this.releaseMjpeg(url);
+    }
     for (const close of this.activeResponses.get(id) ?? []) close();
   }
 
   releaseAll(): void {
+    this.mjpegViews.clear();
     for (const id of this.activeResponses.keys()) this.invalidateCamera(id);
   }
 }
@@ -230,41 +297,47 @@ async function logSnapshot(message: string): Promise<void> {
   await logToFile('snapshot-server.log', message);
 }
 
-export function pipePanasonicMjpeg(upstream: NodeJS.ReadableStream & { destroy(): void }, response: NodeJS.WritableStream & { destroyed?: boolean }, contentType?: string, onFrame?: () => void): void {
+export function pipePanasonicMjpeg(upstream: NodeJS.ReadableStream & { destroy(): void }, response: NodeJS.WritableStream & { destroyed?: boolean }, _contentType?: string, onFrame?: () => void): void {
   const outputBoundary = 'fjoscam-panasonic';
-  let buffer = Buffer.alloc(0);
-  let frames = 0;
+  // Reuse a geometrically grown buffer and scan each byte once. Keep one
+  // boundary byte across chunks for split JPEG markers.
+  let buffer = Buffer.allocUnsafe(64 * 1024);
+  let size = 0;
+  let scanning = 0;
+  let inFrame = false;
   let blocked = false;
 
   upstream.on('data', (chunk: Buffer) => {
     if (response.destroyed) { upstream.destroy(); return; }
     // A corrupt/truncated JPEG must not accumulate for the life of the stream.
-    if (buffer.length + chunk.length > 16 * 1024 * 1024) {
-      upstream.destroy();
-      response.end();
-      return;
+    const needed = size + chunk.length;
+    if (needed > 16 * 1024 * 1024) { upstream.destroy(); response.end(); return; }
+    if (needed > buffer.length) {
+      const next = Buffer.allocUnsafe(Math.min(16 * 1024 * 1024, Math.max(needed, buffer.length * 2)));
+      buffer.copy(next, 0, 0, size);
+      buffer = next;
     }
-    buffer = Buffer.concat([buffer, chunk]);
-    while (!response.destroyed) {
-      const frameStart = findJpegStart(buffer);
-      if (frameStart < 0) {
-        if (buffer.length > 1024 * 1024) buffer = buffer.subarray(buffer.length - 2);
-        return;
-      }
-      if (frameStart > 0) buffer = buffer.subarray(frameStart);
-
-      const frameEnd = findJpegEnd(buffer, 2);
-      if (frameEnd < 0) return;
-
-      const frame = buffer.subarray(0, frameEnd);
-      // Drop frames while the downstream is blocked instead of retaining an
-      // unbounded queue or stopping reads from a legacy camera indefinitely.
-      if (blocked) { buffer = buffer.subarray(frameEnd); continue; }
-      blocked = !writeMjpegFrame(response, outputBoundary, frame);
-      frames += 1;
-      onFrame?.();
-      if (frames === 1) void logSnapshot(`panasonic first frame proxied (${frame.length} bytes, ${contentType ?? 'no content-type'})`);
-      buffer = buffer.subarray(frameEnd);
+    chunk.copy(buffer, size);
+    size = needed;
+    let start = 0;
+    while (scanning + 1 < size && !response.destroyed) {
+      if (buffer[scanning] === 0xff && buffer[scanning + 1] === (inFrame ? 0xd9 : 0xd8)) {
+        if (inFrame) {
+          if (!blocked) {
+            blocked = !writeMjpegFrame(response, outputBoundary, buffer.subarray(start, scanning + 2));
+            onFrame?.();
+          }
+          start = scanning + 2;
+        } else start = scanning;
+        inFrame = !inFrame;
+        scanning += 2;
+      } else scanning++;
+    }
+    if (!inFrame) start = scanning;
+    if (start) {
+      buffer.copy(buffer, 0, start, size);
+      size -= start;
+      scanning -= start;
     }
   });
 
@@ -305,18 +378,4 @@ function waitForDrain(response: NodeJS.WritableStream): Promise<void> {
     response.once('drain', done);
     response.once('close', done);
   });
-}
-
-function findJpegStart(buffer: Buffer): number {
-  for (let index = 0; index < buffer.length - 1; index += 1) {
-    if (buffer[index] === 0xff && buffer[index + 1] === 0xd8) return index;
-  }
-  return -1;
-}
-
-function findJpegEnd(buffer: Buffer, start: number): number {
-  for (let index = start; index < buffer.length - 1; index += 1) {
-    if (buffer[index] === 0xff && buffer[index + 1] === 0xd9) return index + 2;
-  }
-  return -1;
 }

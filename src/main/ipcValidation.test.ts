@@ -15,6 +15,15 @@ describe('IPC runtime boundary', () => {
     ['camera:ptz', ['camera', null]],
     ['camera:ptz', ['camera', { kind: 'zoomLevel', level: 5 }]],
     ['camera:ptz', ['camera', { kind: 'focus', direction: 'in', speed: 10 }]],
+    ['camera:ptz', ['camera', { kind: 'focusPosition', position: -1 }]],
+    ['camera:ptz', ['camera', { kind: 'focusPosition', position: 1.5 }]],
+    ['camera:ptz', ['camera', { kind: 'focusPosition', position: 'max' }]],
+    ['camera:ptz', ['camera', { kind: 'focusPosition', position: 'far', speed: 64 }]],
+    ['camera:ptz', ['camera', { kind: 'focusPosition', position: 'near', repeatId: '' }]],
+    ['camera:ptz', ['camera', { kind: 'autoFocus', position: 12 }]],
+    ['camera:ptz', ['camera', { kind: 'focusPosition', position: 10, repeatId: 'r' }]],
+    ['camera:cancel-focus-repeat', ['camera']],
+    ['camera:cancel-focus-repeat', ['camera', null]],
     ['camera:set-stream-channel', ['camera', -1]],
     ['camera:set-stream-channel', ['camera', '1']],
     ['camera:set-stream-channel', ['camera', Infinity]],
@@ -31,6 +40,8 @@ describe('IPC runtime boundary', () => {
     ['camera:reorder', [['camera', 'camera']]],
     ['camera:remove', [null]],
     ['camera:release-stream', [null]],
+    ['camera:release-mjpeg', ['http://example.invalid/mjpeg/' + 'a'.repeat(32)]],
+    ['camera:release-mjpeg', ['http://127.0.0.1:1234/mjpeg/camera']],
     ['camera:remove', ['a\nb']],
     ['stream:set-audio', [false, Infinity]],
     ['stream:set-audio', [false, 2]],
@@ -54,7 +65,10 @@ describe('IPC runtime boundary', () => {
     }
     expect(() => validateIpcArguments('camera:save', [{ ...input, kind: 'generic', streamUrl: '', username: '' }, 'camera'])).not.toThrow();
     expect(() => validateIpcArguments('camera:save', [{ ...input, kind: 'panasonic', mjpegPath: '/nphMotionJpeg?Resolution=640x480', ptzPath: '/nphControlCamera' }])).not.toThrow();
-    for (const command of [{ kind: 'stop' }, { kind: 'move', direction: 'RightDown', speed: 64 }, { kind: 'zoom', direction: 'in', speed: 1 },
+    expect(() => validateIpcArguments('camera:cancel-focus-repeat', ['camera', 'r'])).not.toThrow();
+    for (const command of [{ kind: 'autoFocus' }, { kind: 'focusPosition', position: 'near' }, { kind: 'focusPosition', position: 109 },
+      { kind: 'focusPosition', position: 'near', repeatId: 'r' },
+      { kind: 'stop' }, { kind: 'move', direction: 'RightDown', speed: 64 }, { kind: 'zoom', direction: 'in', speed: 1 },
       { kind: 'focus', direction: 'near', speed: 10 }, { kind: 'zoomLevel', level: 4 }, { kind: 'zoomPosition', position: 6000 }, { kind: 'preset', presetId: 64 }]) {
       expect(() => validateIpcArguments('camera:ptz', ['camera', command])).not.toThrow();
     }
@@ -76,7 +90,7 @@ describe('IPC runtime boundary', () => {
     const preload = await readFile('src/preload/preload.ts', 'utf8');
     const contracts = await readFile('src/main/ipcValidation.ts', 'utf8');
     const registered = [...main.matchAll(/handleIpc\('([^']+)'/g)].map((match) => match[1]);
-    const exposed = [...preload.matchAll(/ipcRenderer.invoke\('([^']+)'/g)].map((match) => match[1]);
+    const exposed = [...preload.matchAll(/invoke\('([^']+)'/g)].map((match) => match[1]);
     expect(new Set(registered)).toEqual(new Set(exposed));
     for (const channel of registered) expect(contracts).toContain(`'${channel}':`);
   });

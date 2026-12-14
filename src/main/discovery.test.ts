@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ createSocket: vi.fn(), networkInterfaces: vi.fn(() => ({})) }));
 vi.mock('node:dgram', () => ({ default: { createSocket: mocks.createSocket } }));
 vi.mock('node:os', () => ({ networkInterfaces: mocks.networkInterfaces }));
-import { discoverCameras, parseProbeMatches, wsDiscovery } from './discovery.js';
+import { cancelDiscovery, discoverCameras, parseProbeMatches, wsDiscovery } from './discovery.js';
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
@@ -54,6 +54,20 @@ describe('discovery failures', () => {
     }
     const again = discoverCameras(); expect(again).not.toBe(first);
     await vi.runAllTimersAsync(); await again;
+  });
+  it('closes multicast and stops assigning more hosts on cancellation', async () => {
+    vi.useFakeTimers();
+    const udp = mockUdp();
+    mocks.networkInterfaces.mockReturnValue({ Ethernet: [{ address: '10.1.1.1', netmask: '255.255.255.0', family: 'IPv4', internal: false }] });
+    const tcp = vi.spyOn(net, 'createConnection').mockImplementation(() => { throw new Error('synthetic'); });
+    const first = discoverCameras();
+    const started = tcp.mock.calls.length;
+    cancelDiscovery();
+    await first;
+    expect(started).toBeGreaterThan(0);
+    expect(tcp).toHaveBeenCalledTimes(started);
+    expect(udp.close).toHaveBeenCalledOnce();
+    expect(udp.send).not.toHaveBeenCalled();
   });
   it('treats synchronous socket construction errors as closed ports', async () => {
     vi.useFakeTimers(); mockUdp();

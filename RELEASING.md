@@ -64,6 +64,8 @@ For dependency updates, inspect both `npm audit` and the Electron release line's
 
 On Apple Silicon the Intel check requires Rosetta and does not replace testing on physical Intel hardware. Run Mac signing and Electron/safeStorage checks in the logged-in GUI session with access to the signing keychain. SSH can work for tests/builds while still failing for signing (`errSecInternalComponent`) or OS encryption. Do not disable signing, weaken keychain rules or transmit passwords to make the test pass. An explicitly started temporary GUI-session test job can run the same isolated check; remove its job registration afterward. Mac smoke checks require the repository's native signature/identity gate before inspecting the signed go2rtc metadata and notices.
 
+The isolated check compares the SHA-256 of every emitted Electron and renderer file across two successive builds in the same clean installation. The packaged process must match the Electron version in the lockfile. The local verification.json includes the build outputs, OS release, runtime versions and vendor manifest digest. This does not establish byte equivalence of separately signed installers.
+
 The packaged check also calls production installation IPC with a fake installer: it requires the owned go2rtc process to exit before launch and checks playback can reopen after a simulated installation failure. Before distributing updater changes, separately test the real installer/update handoff and restart on each supported platform; the fake installer does not verify file replacement, OS prompts or the macOS native updater.
 
 The [native platform check](docs/utbetring-native-plattform-framdrift.md) records successful signed package checks for both Mac architectures on 22 September 2026, including the existing post-signature hook, plus DMG mount/copy checks of normal production-entry bundles. Intel execution was through Rosetta; physical Intel, real updater handoff and camera field tests remain separate. Repeat the relevant checks for each changed release. Electron 43 retains macOS 12 support and has a scheduled support deadline of 5 January 2027; choose and validate its successor before that deadline. Electron 44 raises the macOS minimum to 13, so that move needs an explicit compatibility decision.
@@ -84,6 +86,14 @@ The executable is normally:
 dist\win-unpacked\Fjoscam.exe
 ```
 
+### Windows signing gate
+
+Use a trusted code-signing identity and timestamp service for releases. Keep certificate keys and signing credentials outside the repository. The release command requires signing. The unpacked development build remains available for local tests without a certificate.
+
+Before distributing a release, verify both the packaged Fjoscam executable and the exact NSIS installer with Get-AuthenticodeSignature. Require Valid status, the approved publisher subject on both, and a trusted timestamp. Confirm that the packaged resources/app-update.yml contains the expected publisherName. The updater also compares the downloaded installer with the running executable before installation. Test the first signed upgrade in a disposable Windows profile, including refusal of an unsigned or differently signed file. Repeat with a valid signed upgrade and verify settings, decryption, restart and a single video process. An existing unsigned installation needs a first manually verified signed installer obtained through an independently authenticated channel. A publisher subject change needs the same transition.
+
+The go2rtc helper is excluded from Windows re-signing so that the packaged source SHA-256 remains verifiable at launch. Keep the exclusion specific to go2rtc.exe. Mac bundles retain their native nested signing checks.
+
 For the NSIS installer and updater metadata:
 
 ```powershell
@@ -98,7 +108,7 @@ Fjoscam Setup X.Y.Z.exe
 Fjoscam Setup X.Y.Z.exe.blockmap
 ```
 
-`latest.yml` must name the exact installer, contain the release version, and match the installer's generated size and SHA-512. The current project config does not define an explicit Windows signing identity; do not describe a Windows artifact as signed unless that exact artifact has been verified separately.
+`latest.yml` must name the exact installer, contain the release version, and match the installer's generated size and SHA-512. Record the verified signer, timestamp and artifact hashes in the release evidence. Stop if signing or verification fails.
 
 ### EPERM or EBUSY in the unpacked directory
 

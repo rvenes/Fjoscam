@@ -1,8 +1,10 @@
 # Bundled go2rtc
 
-Upstream: [AlexxIT/go2rtc v1.9.14](https://github.com/AlexxIT/go2rtc/releases/tag/v1.9.14), source commit `b5948cfb25404cc5cb37b166ecaa2dca20b11d4b`, built with Go 1.25.6. The upstream MIT notice is in `LICENSE`.
+Upstream: [AlexxIT/go2rtc v1.9.15](https://github.com/AlexxIT/go2rtc/releases/tag/v1.9.15), source commit `7c05066c90ab6ad1fccb506d5f0408aa31ebe60f`, built with Go 1.27.3. The upstream MIT notice is in `LICENSE`.
 
-`manifest.json` records exact repository binary sizes/SHA-256 and official release archive SHA-256. On 20 September 2026, all three archives were downloaded from that release, checked against GitHub's asset digest metadata, and their contained binaries matched the repository copies byte for byte. This establishes a match to the published release; it is not a reproducible source-build or independent publisher-signature proof.
+`manifest.json` records exact repository binary sizes/SHA-256 and official release archive SHA-256. On 12 December 2026, all three archives were downloaded from that release, checked against GitHub's asset digest metadata, and their contained binaries matched the repository copies byte for byte. This establishes a match to the published release; it is not a reproducible source-build or independent publisher-signature proof.
+
+The player files in player/ are from www/ at the pinned source revision. The local copies omit external icons and manifest links and use an empty ICE server list. Review these changes and hashes on upgrades.
 
 ## Local verification
 
@@ -34,7 +36,7 @@ All notices and the complete source manifest remain in each package. The manifes
 
 ## Go module notices and regeneration
 
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) indexes all 34 dependency modules recorded in the three binaries. The 48 collected texts include original module LICENSE/NOTICE/PATENTS files, Paho's separately named license texts, the Go toolchain's root LICENSE/PATENTS and a full Apache 2.0 text for modules that only supply headers. `modules.json` maps every original path to its local copy, hash and source archive. Texts retain their original bytes; `.gitattributes` disables newline conversion for them.
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) indexes all 36 dependency modules recorded in the three binaries. The 50 collected texts include original module LICENSE/NOTICE/PATENTS files, Paho's separately named license texts, the Go toolchain's root LICENSE/PATENTS and a full Apache 2.0 text for modules that only supply headers. `modules.json` maps every original path to its local copy, hash and source archive. Texts retain their original bytes; `.gitattributes` disables newline conversion for them.
 
 The maintenance collector needs Python 3.10+ (standard library only) and network access to the official Go module proxy, Go source repository and Apache license text. Normal tests/builds need neither Python nor network for these checks. After independently verifying upgraded release archives and updating the binary manifest, export hash-verified metadata and collect into a **new** output directory:
 

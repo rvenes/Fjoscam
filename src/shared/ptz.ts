@@ -1,4 +1,11 @@
-import type { Preset, PtzCommand } from './types.js';
+import type { Preset, PtzCommand, ZoomRange } from './types.js';
+
+export const hybridZoomUnit = 1000;
+export const hybridZoomStep = hybridZoomUnit / 10;
+
+export function isHybridZoomRange(range: ZoomRange): boolean {
+  return range.min === hybridZoomUnit && range.max === 6 * hybridZoomUnit;
+}
 
 export function commandToReolinkOp(command: PtzCommand): string {
   switch (command.kind) {
@@ -9,10 +16,13 @@ export function commandToReolinkOp(command: PtzCommand): string {
     case 'zoom':
       return command.direction === 'in' ? 'ZoomInc' : 'ZoomDec';
     case 'zoomLevel':
+    case 'autoFocus':
     case 'zoomPosition':
       return 'ZoomPos';
     case 'focus':
       return command.direction === 'near' ? 'FocusDec' : 'FocusInc';
+    case 'focusPosition':
+      return 'FocusPos';
     case 'preset':
       return 'ToPos';
     default:

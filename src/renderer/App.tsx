@@ -1,26 +1,29 @@
 import { FormEvent, MouseEvent, WheelEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowDown, ArrowDownLeft, ArrowDownRight, ArrowLeft, ArrowRight, ArrowUp, ArrowUpLeft, ArrowUpRight, Camera, Crosshair, Eye, Focus, Loader2, Pause, Play, Plus, Radio, RotateCcw, Trash2, Volume2, VolumeX, WifiOff, ZoomIn, ZoomOut } from 'lucide-react';
+import { ArrowDown, ArrowDownLeft, ArrowDownRight, ArrowLeft, ArrowRight, ArrowUp, ArrowUpLeft, ArrowUpRight, Camera, Crosshair, Loader2, Pause, Play, Plus, Radio, RotateCcw, Trash2, Volume2, VolumeX, WifiOff, ZoomIn, ZoomOut } from 'lucide-react';
 import type { AppState, CameraConfig, CameraDiscoveryResult, CameraInput, CameraProfile, ConnectionStatus, IrLightMode, IrLightsInfo, Preset, PtzCommand, PtzDirection, StreamInfo, UpdateStatus, WhiteLedState, ZoomFocusState, ZoomRange } from '../shared/types';
-import { clickToPtzCommand, presetForKey, presetIdFromKey, zoomNudgeStep } from '../shared/ptz';
+import { clickToPtzCommand, hybridZoomStep, hybridZoomUnit, isHybridZoomRange, presetForKey, presetIdFromKey, zoomNudgeStep } from '../shared/ptz';
 import './styles.css';
-import { CameraTlsSettings } from './CameraTlsSettings';
+import { CameraSettings } from './CameraSettings';
+import { FocusButton } from './FocusButton';
+import { PreciseFocus } from './PreciseFocus';
 import { certificateProblem, errorMessage } from './cameraFeedback';
 import { useCameraWork } from './useCameraWork';
+import { usePanTiltFocus } from './usePanTiltFocus';
 import { usePlaybackHealth } from './usePlaybackHealth';
 import { coalescedWriter } from './coalescedWriter';
 import { useWindowFullscreen } from './useWindowFullscreen';
 import { Modal } from './Modal';
-import { CameraDiscovery, discoveryDisplayName } from './CameraDiscovery';
+import { discoveryDisplayName } from './CameraDiscovery';
 import { panasonicPresets } from '../shared/cameraDefaults';
-import { allowsPtz, cameraControls, supportsSecondaryLens } from '../shared/cameraControls';
+import { allowsPtz, allowsWhiteLed, cameraControls, supportsSecondaryLens } from '../shared/cameraControls';
 
 const defaultInput: CameraInput = {
   kind: 'reolink',
   name: '',
   host: '',
-  protocol: 'http',
-  httpPort: 80,
+  protocol: 'https',
+  httpPort: 443,
   rtspPort: 554,
   username: 'admin',
   password: '',
@@ -78,12 +81,15 @@ export default function App() {
   const [presetDraftName, setPresetDraftName] = useState('Preset 1');
   const [speed, setSpeed] = useState(30);
   const [focusSpeed, setFocusSpeed] = useState(20);
+  const [focusReading, setFocusReading] = useState<ZoomFocusState>();
+  const [focusing, setFocusing] = useState(false);
   const [presets, setPresets] = useState<Preset[]>([]);
   const [streamInfo, setStreamInfo] = useState<{ high?: StreamInfo; low?: StreamInfo }>({});
   const [loadedProfile, setProfile] = useState<CameraProfile | undefined>();
   const profileOwner = useRef<ReturnType<typeof useCameraWork> | null>(null);
   const [irLights, setIrLights] = useState<IrLightsInfo | undefined>();
   const [whiteLed, setWhiteLed] = useState<WhiteLedState | undefined>();
+  const pendingLampState = useRef<boolean | undefined>(undefined);
   const [snapshotUrl, setSnapshotUrl] = useState('');
   const [fallbackUrl, setFallbackUrl] = useState('');
   const [isStreamEnabled, setIsStreamEnabled] = useState(true);
@@ -111,8 +117,9 @@ export default function App() {
     panY: number;
   } | null>(null);
   const runtimeLoadRef = useRef(0);
+  const mjpegOwnerRef = useRef<string | null>(null);
   const streamOwnerRef = useRef<string | null>(null);
-  const zoomTargetRef = useRef<number | null>(null);
+  const zoomTargetRef = useRef<number | 'max' | null>(null);
   const zoomSendTimerRef = useRef<number | null>(null);
   const zoomBusyRef = useRef(false);
   const zoomPermissionRevision = useRef(0);
@@ -127,7 +134,7 @@ export default function App() {
   const busyRequest = useRef(0);
   const zoomInteractionRef = useRef(0);
   const zoomHoldRef = useRef(false);
-  const ptzCameraIdRef = useRef<string | null>(null);
+  const heldPtz = useRef<{ cameraId: string; afterStop?: () => Promise<void> } | null>(null);
   const [status, setStatus] = useState<ConnectionStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -145,19 +152,29 @@ export default function App() {
   const profile = profileOwner.current === cameraWork ? loadedProfile : undefined;
   const hasSecondaryLens = activeCamera ? supportsSecondaryLens(activeCamera, profile) : false;
   const controls = cameraControls(activeCamera, profile);
-  const canZoom = isReolinkCamera && controls.zoom;
+  const hybrid = controls.hybridZoom;
+  const canReadZoom = isReolinkCamera && (controls.zoom || profile?.capabilities.zoomRead === true) &&
+    (!hybrid || activeCamera?.streamChannel === 1);
+  const [lastApi, setLastApi] = useState<number>();
+  const [zoomKnown, setZoomKnown] = useState(false);
+  const canZoom = isReolinkCamera && controls.zoom && (!hybrid || (zoomKnown && isHybridZoomRange(zoomRange)));
   const lightWriter = useMemo(() => coalescedWriter<{ mode?: number; enabled?: boolean; brightness?: number }>(
-    (patch) => window.fjoscam.setWhiteLed(activeCamera!.id, patch)), [cameraWork, controls.light]);
+    (patch) => window.fjoscam.setWhiteLed(activeCamera!.id, patch)), [cameraWork, controls.light, controls.lightBrightness, controls.lightMode]);
   const irWriter = useMemo(() => coalescedWriter<{ mode: IrLightMode }>(
     (patch) => window.fjoscam.setIrLights(activeCamera!.id, patch.mode)), [cameraWork, controls.ir]);
-  useLayoutEffect(() => () => lightWriter.cancel(), [lightWriter]);
+  useLayoutEffect(() => () => { lightWriter.cancel(); pendingLampState.current = undefined; }, [lightWriter]);
   useLayoutEffect(() => () => irWriter.cancel(), [irWriter]);
   const playback = usePlaybackHealth(streamSrc(), isStreamEnabled && !systemSuspended, () => {
     setStreamFailure(false);
     setStreamRevision((value) => value + 1);
-  });
+  }, !streamFailure && tlsProblem?.owner !== cameraWork && (!isReolinkCamera || !!profile));
   const playbackText = systemSuspended ? 'Computer sleeping · playback paused' : streamFailure ? 'Playback failed. Reconnect to retry.' : playback.text;
+  useEffect(() => {
+    if (playback.certificate) setTlsProblem({ owner: cameraWork, protocol: playback.certificate });
+  }, [cameraWork, playback.certificate]);
   const modalOpen = showSettings || showAbout || showPresetDialog || (showUpdateDialog && !!updateStatus);
+  const canFocusAfterMove = controls.autoFocus && controls.move && isStreamEnabled && !systemSuspended && !modalOpen;
+  const panTiltFocus = usePanTiltFocus(activeCamera?.id, canFocusAfterMove, startAutoFocus, setMessage);
   useLayoutEffect(() => {
     if (modalOpen) { cancelZoomWork(); void stopHeldPtz(); }
   }, [modalOpen]);
@@ -169,8 +186,11 @@ export default function App() {
   }
 
   function clearCameraWork() {
+    panTiltFocus.cancel();
+    setLastApi(undefined); setZoomKnown(false); setFocusReading(undefined); setFocusing(false);
     setTlsProblem(undefined);
     lightWriter.cancel(); irWriter.cancel();
+    pendingLampState.current = undefined;
     cameraWork.invalidate();
     clearCurrentStream();
     cancelZoomWork();
@@ -255,16 +275,17 @@ export default function App() {
   }
 
   useEffect(() => {
-    const stop = () => { void stopHeldPtz(); };
+    const stop = () => { panTiltFocus.cancel(); void stopHeldPtz(); };
+    const release = () => { void stopHeldPtz(true); };
     const visibility = () => { if (document.hidden) stop(); };
     window.addEventListener('blur', stop);
-    window.addEventListener('mouseup', stop);
+    window.addEventListener('mouseup', release);
     window.addEventListener('pointercancel', stop);
     document.addEventListener('visibilitychange', visibility);
     return () => {
       stop();
       window.removeEventListener('blur', stop);
-      window.removeEventListener('mouseup', stop);
+      window.removeEventListener('mouseup', release);
       window.removeEventListener('pointercancel', stop);
       document.removeEventListener('visibilitychange', visibility);
     };
@@ -294,6 +315,7 @@ export default function App() {
     });
     return () => {
       mounted.current = false;
+      releaseMjpegView();
       releaseCurrentStream();
       removeOpenPanelListener();
       removeCameraEditListener();
@@ -305,7 +327,19 @@ export default function App() {
   useLayoutEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       if (modalOpen) return;
-      if (isEditableTarget(event.target)) return;
+      // Some Windows input sources send the symbol without a numpad code.
+      // Only accept it in the tracking view, including on its own slider.
+      if (hybrid && canZoom && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey &&
+          (!isEditableTarget(event.target) || (event.target instanceof HTMLInputElement && event.target.matches('.zoom-position-control input')))) {
+        const plus = event.code === 'NumpadMultiply' || event.key === '*';
+        if (plus || event.code === 'NumpadDivide' || event.key === '/') {
+          event.preventDefault();
+          if (!event.repeat) nudgeCameraZoom(plus ? 1 : -1);
+          return;
+        }
+      }
+      if (isEditableTarget(event.target) && !(event.target instanceof HTMLInputElement &&
+          event.target.closest('.focus-after-move') && numpadDirection(event.code))) return;
 
       if (event.code === 'F11' || event.code === 'Enter' || event.code === 'NumpadEnter') {
         event.preventDefault();
@@ -360,15 +394,15 @@ export default function App() {
         return;
       }
 
-      if (event.code === 'NumpadDivide') {
+      if (!hybrid && event.code === 'NumpadDivide') {
         event.preventDefault();
-        if (!event.repeat && isReolinkCamera) nudgeOpticalZoom(-1);
+        if (!event.repeat && isReolinkCamera) nudgeCameraZoom(-1);
         return;
       }
 
-      if (event.code === 'NumpadMultiply') {
+      if (!hybrid && event.code === 'NumpadMultiply') {
         event.preventDefault();
-        if (!event.repeat && isReolinkCamera) nudgeOpticalZoom(1);
+        if (!event.repeat && isReolinkCamera) nudgeCameraZoom(1);
         return;
       }
 
@@ -383,7 +417,7 @@ export default function App() {
     function handleKeyUp(event: KeyboardEvent) {
       if (numpadDirection(event.code)) {
         event.preventDefault();
-        void stopHeldPtz();
+        void stopHeldPtz(true);
       }
     }
 
@@ -393,7 +427,7 @@ export default function App() {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [activeCamera, cameraWork, profile, isReolinkCamera, modalOpen, opticalZoomPosition, presets, speed, state.cameras, viewerFullscreen, zoomRange]);
+  }, [activeCamera, cameraWork, profile, isReolinkCamera, canZoom, modalOpen, opticalZoomPosition, presets, speed, state.cameras, viewerFullscreen, zoomRange, canFocusAfterMove, panTiltFocus.enabled]);
 
   useEffect(() => {
     if (activeCamera) void loadCameraProfile(activeCamera.id);
@@ -402,9 +436,9 @@ export default function App() {
   useEffect(() => {
     if (activeCamera && canZoom && !viewChanging.current && activeCamera.streamChannel === 1 && teleZoomPending.current === activeCamera.id) {
       teleZoomPending.current = null;
-      zoomToMax();
+      if (!hybrid) zoomToMax();
     }
-  }, [cameraWork, canZoom]);
+  }, [cameraWork, canZoom, hybrid]);
 
   useEffect(() => {
     if (!activeCamera || !isReolinkCamera) return;
@@ -453,7 +487,8 @@ export default function App() {
   // for the slider and keyboard nudges to work from the camera's real position.
   useEffect(() => {
     zoomInteractionRef.current = 0;
-    if (!activeCamera || !canZoom) {
+    if (focusing) return; // Autofocus owns the lens reads until it settles.
+    if (!activeCamera || !canReadZoom) {
       setOpticalZoomPosition(0);
       setZoomRange(defaultZoomRange);
       return;
@@ -498,9 +533,9 @@ export default function App() {
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [cameraWork, canZoom, isStreamEnabled]);
+  }, [cameraWork, canReadZoom, isStreamEnabled, focusing]);
 
-  async function loadCameraProfile(id: string) {
+  async function loadCameraProfile(id: string, supplied?: CameraProfile) {
     const camera = state.cameras.find((item) => item.id === id);
     if (camera?.kind && camera.kind !== 'reolink') {
       setProfile(undefined);
@@ -512,19 +547,26 @@ export default function App() {
     const currentIr = cameraWork.capture('ir');
     const currentLed = cameraWork.capture('white-led-read');
     try {
-      const nextProfile = await window.fjoscam.getProfile(id);
+      const nextProfile = supplied ?? await window.fjoscam.getProfile(id);
       if (!current()) return;
       profileOwner.current = cameraWork;
       setProfile(nextProfile);
+      if (nextProfile) setLastApi(Date.now());
       await Promise.all([
         nextProfile?.capabilities.irLights ? window.fjoscam.getIrLights(id).then((value) => {
           if (currentIr() && !irWriter.busy()) setIrLights(value);
         }).catch((error) => { if (currentIr()) reportCameraError(error); }) : undefined,
-        nextProfile?.capabilities.whiteLed ? window.fjoscam.getWhiteLed(id).then((value) => {
+        (nextProfile?.capabilities.whiteLed || nextProfile?.capabilities.lightRead) ? window.fjoscam.getWhiteLed(id).then((value) => {
           if (currentLed() && !lightWriter.busy()) setWhiteLed(value);
         }).catch((error) => { if (currentLed()) reportCameraError(error); }) : undefined,
       ]);
-    } catch (error) { if (current()) reportCameraError(error); }
+    } catch (error) {
+      if (current()) {
+        profileOwner.current = null;
+        setProfile(undefined);
+        reportCameraError(error);
+      }
+    }
   }
 
   async function refresh() {
@@ -569,6 +611,24 @@ export default function App() {
     });
   }
 
+  async function prepareMjpeg(id: string, current: () => boolean) {
+    const url = await window.fjoscam.getMjpegUrl(id);
+    if (!current()) {
+      await window.fjoscam.releaseMjpeg(url);
+      return;
+    }
+    mjpegOwnerRef.current = url;
+    return url;
+  }
+
+  function releaseMjpegView() {
+    const url = mjpegOwnerRef.current;
+    mjpegOwnerRef.current = null;
+    if (url) void window.fjoscam.releaseMjpeg(url).catch(() => {
+      if (mounted.current) setMessage('Could not release the previous MJPEG stream.');
+    });
+  }
+
   async function loadWebRtcRuntime(id: string) {
     const loadId = runtimeLoadRef.current + 1;
     runtimeLoadRef.current = loadId;
@@ -582,8 +642,8 @@ export default function App() {
       setSnapshotUrl('');
       const camera = state.cameras.find((item) => item.id === id);
       if (camera?.kind === 'panasonic') {
-        const mjpegUrl = await window.fjoscam.getMjpegUrl(id);
-        if (!current()) return;
+        const mjpegUrl = await prepareMjpeg(id, current);
+        if (!mjpegUrl || !current()) return;
         setSnapshotUrl(mjpegUrl);
         setPresets(panasonicPresets());
         setStreamInfo({});
@@ -610,7 +670,8 @@ export default function App() {
       const metadataCurrent = cameraWork.capture('stream-info');
       void window.fjoscam.getStreamInfo(id).then((info) => {
         if (current() && metadataCurrent()) setStreamInfo(info);
-      }).catch(() => undefined);
+      }).catch((error) => { if (current() && metadataCurrent()) reportCameraError(error); });
+      void prepareMjpeg(id, current).then((url) => { if (url && current()) setFallbackUrl(url); }).catch(() => undefined);
 
       streamOwnerRef.current = id;
       const webRtcStream = await window.fjoscam.getWebRtcStream(id);
@@ -620,9 +681,7 @@ export default function App() {
       setMessage('');
 
 
-      const nextFallbackUrl = await window.fjoscam.getMjpegUrl(id).catch(() => '');
-      if (!current()) return;
-      setFallbackUrl(nextFallbackUrl);
+
     } catch (error) {
       if (current()) { setStreamFailure(true); reportCameraError(error); }
     }
@@ -641,7 +700,7 @@ export default function App() {
   }
 
   async function selectCamera(id: string) {
-    await changeState(() => window.fjoscam.setActiveCamera(id));
+    if (viewChanging.current || activeCamera?.id !== id) await changeState(() => window.fjoscam.setActiveCamera(id));
   }
 
   async function setViewChannel(channel: number) {
@@ -653,7 +712,7 @@ export default function App() {
   }
 
   async function setStreamQuality(lowLatency: boolean) {
-    if (!activeCamera) return;
+    if (!activeCamera || (!viewChanging.current && activeCamera.lowLatency === lowLatency)) return;
     await changeState(() => window.fjoscam.setStreamQuality(activeCamera.id, lowLatency));
   }
 
@@ -670,14 +729,7 @@ export default function App() {
       if (!result.ok && certificateProblem(result.message)) reportCameraError(result.message);
       if (result.presets && controls.presets) setPresets(result.presets);
       if (result.streams && metadataCurrent()) setStreamInfo(result.streams);
-      if (result.cameraName && activeCamera && activeCamera.name !== result.cameraName) {
-        await changeState(async (latest) => {
-          const camera = latest.cameras.find((item) => item.id === id);
-          // Never restore settings captured before another queued edit.
-          if (!current() || !camera) return latest;
-          return window.fjoscam.saveCamera({ ...camera, name: result.cameraName!, password: '' }, id);
-        }, false);
-      }
+      if (result.ok && isReolinkCamera) await loadCameraProfile(id, result.profile);
     } catch (error) {
       if (current()) reportCameraError(error);
     } finally { finish(); }
@@ -708,46 +760,54 @@ export default function App() {
     }, false);
   }
 
+  async function recoverIr(current: () => boolean, error: unknown) {
+    if (!activeCamera || !current()) return;
+    reportCameraError(error);
+    // Remove the optimistic value even when readback also fails.
+    setIrLights(undefined);
+    const actual = await window.fjoscam.getIrLights(activeCamera.id).catch(() => undefined);
+    if (current()) setIrLights(actual);
+  }
+
   async function changeIrMode(mode: IrLightMode) {
     if (!activeCamera || !controls.ir || viewChanging.current) return;
     const current = cameraWork.capture('ir');
     setMessage('Updating IR lights...');
     setIrLights((value) => (value ? { ...value, mode } : { mode, options: ['auto', 'on', 'off'] }));
-    irWriter.push({ mode }, { current, success: () => setMessage('IR lights updated'), error: (error) => reportCameraError(error) });
+    irWriter.push({ mode }, { current, success: () => setMessage('IR lights updated'), error: (error) => void recoverIr(current, error) });
   }
 
-  // Spotlight behaviour: 0 = off (IR night vision takes over), 1 = auto at
-  // night on detection, 3 = the camera's own schedule.
-  async function setCameraLightMode(mode: 0 | 1 | 3) {
-    if (!activeCamera || !controls.light || viewChanging.current) return;
+  function changeSpotlight(patch: { enabled?: boolean; mode?: number; brightness?: number }, delay = 0) {
+    if (!activeCamera || !whiteLed || !allowsWhiteLed(patch, controls) || viewChanging.current) return;
     const current = cameraWork.capture('white-led-write');
     cameraWork.capture('white-led-read');
     setMessage('Updating spotlight...');
-    setWhiteLed((value) => ({ ...value, enabled: mode !== 0, mode }));
-    lightWriter.push({ mode }, { current,
-      success: () => setMessage(mode === 0 ? 'Spotlight off - IR night vision active' : mode === 1 ? 'Spotlight auto (motion at night)' : 'Spotlight on camera schedule'),
-      error: (error) => reportCameraError(error) });
-  }
-
-  async function setLegacyCameraLight(enabled: boolean) {
-    if (!activeCamera || !controls.light || viewChanging.current) return;
-    const current = cameraWork.capture('white-led-write');
-    cameraWork.capture('white-led-read');
-    const brightness = enabled ? (whiteLed?.brightness && whiteLed.brightness > 0 ? whiteLed.brightness : 85) : 0;
-    setMessage('Updating spotlight...');
-    setWhiteLed((value) => ({ ...value, enabled, brightness }));
-    lightWriter.push({ enabled, brightness }, { current, success: () => setMessage(enabled ? 'Spotlight on' : 'Spotlight off'),
-      error: (error) => reportCameraError(error) });
-  }
-
-  async function setCameraLightBrightness(brightness: number) {
-    if (!activeCamera || !controls.light || viewChanging.current) return;
-    const current = cameraWork.capture('white-led-write');
-    cameraWork.capture('white-led-read');
-    setWhiteLed((value) => ({ ...value, enabled: value?.enabled ?? false, brightness, supportsBrightness: true }));
-    setMessage('Updating spotlight...');
-    lightWriter.push({ brightness }, { current, success: () => setMessage(`Spotlight brightness ${brightness}%`),
-      error: (error) => reportCameraError(error) }, 150);
+    // Track the slider locally. Only camera feedback can confirm the lamp state.
+    if (patch.brightness !== undefined) setWhiteLed({ ...whiteLed, brightness: patch.brightness });
+    if (patch.enabled !== undefined) pendingLampState.current = patch.enabled;
+    const expected = pendingLampState.current;
+    const confirm = async (writeError?: unknown) => {
+      // TrackMix can acknowledge a switch before GetWhiteLed reflects it.
+      // A timed-out write can also take effect later. Retry only successful
+      // reads that disagree, never the write or a rejected login.
+      const read = () => window.fjoscam.getWhiteLed(activeCamera.id).catch(() => undefined);
+      let actual = await read();
+      for (const ms of [600, 1500, 3000]) {
+        if (!current() || !actual || expected === undefined || actual.enabled === expected) break;
+        await new Promise(resolve => window.setTimeout(resolve, ms));
+        if (!current()) return;
+        actual = await read();
+      }
+      if (!current()) return;
+      pendingLampState.current = undefined;
+      setWhiteLed(actual ?? { ...whiteLed, enabled: undefined, mode: undefined, brightness: undefined });
+      if (writeError && (expected === undefined || actual?.enabled !== expected || patch.brightness !== undefined || patch.mode !== undefined)) reportCameraError(writeError);
+      else if (!actual) setMessage('Spotlight status unknown. Reconnect to refresh.');
+      else if (expected !== undefined && actual.enabled !== expected) setMessage('Camera did not confirm the requested spotlight state.');
+      else setMessage(actual.enabled === undefined ? 'Spotlight settings updated'
+        : actual.enabled ? 'Spotlight on' : 'Spotlight off');
+    };
+    lightWriter.push(patch, { current, success: () => void confirm(), error: error => void confirm(error) }, delay);
   }
 
   async function playSiren() {
@@ -813,6 +873,8 @@ export default function App() {
     setForm({
       ...form,
       kind,
+      password: '',
+      streamUrl: '',
       httpsTrust: kind === 'generic' ? undefined : form.httpsTrust,
       rtspsTrust: undefined,
       allowInsecureOnvif: false,
@@ -820,7 +882,8 @@ export default function App() {
         ? {
             name: form.name || 'Panasonic',
             username: form.username === 'admin' ? '' : form.username,
-            httpPort: form.httpPort || 80,
+            protocol: 'http' as const,
+            httpPort: 80,
             rtspPort: form.rtspPort || 554,
             mjpegPath: form.mjpegPath || '/nphMotionJpeg?Resolution=640x480&Quality=Standard',
             ptzPath: form.ptzPath || '/nphControlCamera',
@@ -828,12 +891,10 @@ export default function App() {
         : kind === 'generic'
           ? {
               name: form.name || 'UniFi / generic stream',
-              host: inferHostFromStreamUrl(form.streamUrl || form.host),
+              host: '',
               username: form.username || '',
-              password: form.password || '',
               httpPort: form.httpPort || 80,
               rtspPort: form.rtspPort || 554,
-              streamUrl: form.streamUrl || '',
             }
         : {}),
     });
@@ -860,7 +921,8 @@ export default function App() {
   }
 
   async function send(command: PtzCommand) {
-    if (command.kind === 'stop' && ptzCameraIdRef.current) {
+    if (command.kind === 'stop' && heldPtz.current) {
+      panTiltFocus.cancel();
       await stopHeldPtz();
       return;
     }
@@ -868,9 +930,16 @@ export default function App() {
     if (!allowsPtz(command, controls)) return;
     const current = cameraWork.capture();
     const cameraId = activeCamera.id;
-    if (['move', 'zoom', 'focus'].includes(command.kind)) ptzCameraIdRef.current = cameraId;
+    panTiltFocus.cancel();
+    const schedule = command.kind === 'move' ? panTiltFocus.beginMove() : undefined;
     try {
-      await window.fjoscam.sendPtz(cameraId, command);
+      const sent = window.fjoscam.sendPtz(cameraId, command);
+      if (['move', 'zoom', 'focus'].includes(command.kind)) {
+        // Release must send Stop immediately, even before the move reply.
+        const moved = schedule && sent.then(result => result === 'moveConfirmed', () => false);
+        heldPtz.current = { cameraId, afterStop: schedule && (async () => { if (await moved) schedule(); }) };
+      }
+      await sent;
       if (!current()) return;
       // Preset recall usually moves the optical zoom as well.
       if (command.kind === 'preset' && isReolinkCamera) scheduleZoomRefresh(2500);
@@ -879,13 +948,16 @@ export default function App() {
     }
   }
 
-  async function stopHeldPtz() {
+  async function stopHeldPtz(released = false) {
     const current = cameraWork.capture();
-    const cameraId = ptzCameraIdRef.current;
-    ptzCameraIdRef.current = null;
+    const held = heldPtz.current;
+    heldPtz.current = null;
     zoomHoldRef.current = false;
-    if (!cameraId) return;
-    try { await window.fjoscam.sendPtz(cameraId, { kind: 'stop' }); }
+    if (!held) return;
+    try {
+      await window.fjoscam.sendPtz(held.cameraId, { kind: 'stop' });
+      if (released && current()) await held.afterStop?.();
+    }
     catch (error) { if (current()) reportCameraError(error); }
   }
 
@@ -901,8 +973,29 @@ export default function App() {
     scheduleZoomRefresh(600);
   }
 
+  async function startAutoFocus() {
+    panTiltFocus.cancel();
+    if (!activeCamera || !controls.autoFocus || focusing || viewChanging.current) return;
+    if (zoomBusyRef.current || zoomTargetRef.current !== null || heldPtz.current) {
+      setMessage('Finish moving or zooming the camera before using autofocus.');
+      return;
+    }
+    const current = cameraWork.capture('autofocus');
+    cameraWork.capture('zoom-read');
+    setFocusing(true);
+    try {
+      const result = await window.fjoscam.sendPtz(activeCamera.id, { kind: 'autoFocus' });
+      if (current() && result && result !== 'moveConfirmed') applyZoomState(result);
+    } catch (error) {
+      if (current()) reportCameraError(error);
+    } finally {
+      if (current()) setFocusing(false);
+    }
+  }
+
   function applyZoomState(state: ZoomFocusState) {
-    if (typeof state.zoom === 'number') setOpticalZoomPosition(state.zoom);
+    if (controls.preciseFocus && state.focus !== undefined) setFocusReading(state);
+    if (typeof state.zoom === 'number') { setZoomKnown(true); setOpticalZoomPosition(state.zoom); }
     if (state.zoomRange) setZoomRange(state.zoomRange);
   }
 
@@ -910,14 +1003,15 @@ export default function App() {
   // and repeated key presses collapse into one camera command. The raw target is
   // sent unclamped: the main process clamps against the camera's real range, so a
   // stale local range can never zoom the wrong way.
-  function queueZoomPosition(position: number) {
+  function queueZoomPosition(position: number | 'max') {
     if (!activeCamera || !canZoom || viewChanging.current) return;
+    panTiltFocus.cancel();
     const current = captureZoomWork();
     cameraWork.capture('zoom-read');
-    const target = Math.round(position);
+    const target = position === 'max' ? position : Math.max(0, Math.round(position));
     zoomTargetRef.current = target;
     zoomInteractionRef.current = Date.now();
-    setOpticalZoomPosition(clamp(target, zoomRange.min, zoomRange.max));
+    setOpticalZoomPosition(target === 'max' ? zoomRange.max : clamp(target, zoomRange.min, zoomRange.max));
     if (zoomSendTimerRef.current !== null) window.clearTimeout(zoomSendTimerRef.current);
     zoomSendTimerRef.current = window.setTimeout(() => {
       zoomSendTimerRef.current = null;
@@ -944,14 +1038,19 @@ export default function App() {
     }
   }
 
-  function nudgeOpticalZoom(direction: -1 | 1) {
-    const base = zoomTargetRef.current ?? opticalZoomPosition;
+  function nudgeCameraZoom(direction: -1 | 1) {
+    const base = zoomTargetRef.current === 'max' ? zoomRange.max : zoomTargetRef.current ?? opticalZoomPosition;
+    if (hybrid) {
+      const target = clamp(base + direction * hybridZoomStep, zoomRange.min, zoomRange.max);
+      if (target !== base) queueZoomPosition(target);
+      return;
+    }
     queueZoomPosition(base + direction * zoomNudgeStep(zoomRange));
   }
 
   function zoomToMax() {
     // The main process clamps to the camera's true maximum.
-    queueZoomPosition(Number.MAX_SAFE_INTEGER);
+    queueZoomPosition('max');
   }
 
   function scheduleZoomRefresh(delayMs: number) {
@@ -1088,7 +1187,7 @@ export default function App() {
       stopDigitalDrag();
       return;
     }
-    void send({ kind: 'stop' });
+    void stopHeldPtz(true);
   }
 
   function handleWheel(event: WheelEvent<HTMLDivElement>) {
@@ -1189,7 +1288,7 @@ export default function App() {
 
   const activeStreamInfo = activeCamera?.lowLatency ? streamInfo.low : streamInfo.high;
   const streamDetail = activeCamera
-    ? `${playbackText}${playback.state === 'live' ? formatStreamInfo(activeStreamInfo) : ''}${digitalZoom > 1 ? ` · Digital zoom ${digitalZoom.toFixed(1)}x` : ''}` : '';
+    ? `${playbackText}${playback.state === 'live' ? formatStreamInfo(activeStreamInfo) + (playback.decoded ? ' · Decoded ' + playback.decoded : '') : ''}${digitalZoom > 1 ? ` · Digital zoom ${digitalZoom.toFixed(1)}x` : ''}` : '';
 
   function handleStreamError() {
     if (isStreamEnabled) setStreamFailure(true);
@@ -1217,6 +1316,7 @@ export default function App() {
 
   function clearCurrentStream() {
     runtimeLoadRef.current += 1;
+    releaseMjpegView();
     releaseCurrentStream();
     setStreamFailure(false);
     setSnapshotUrl('');
@@ -1253,6 +1353,8 @@ export default function App() {
             </button>
           </div>
           {cameraEditMode && <div className="edit-mode-banner">Camera edit mode</div>}
+          {state.cleanupWarning && <div className="configuration-notice" role="alert">Settings saved. Video service did not close. Reconnect to retry.</div>}
+          {state.backupWarning && <div className="configuration-notice" role="alert">Settings saved. The backup could not be updated.</div>}
           {state.configurationNotice === 'recovered-from-backup' && (
             <div className="configuration-notice" role="alert">
               <strong>Camera settings recovered from backup.</strong>
@@ -1307,8 +1409,8 @@ export default function App() {
                       title={direction}
                       disabled={!allowsPtz({ kind: 'move', direction, speed }, controls)}
                       onMouseDown={() => void send({ kind: 'move', direction, speed })}
-                      onMouseUp={() => void send({ kind: 'stop' })}
-                      onMouseLeave={() => void send({ kind: 'stop' })}
+                      onMouseUp={() => void stopHeldPtz(true)}
+                      onMouseLeave={() => void stopHeldPtz(true)}
                     >
                       <Icon size={20} />
                     </button>
@@ -1324,14 +1426,24 @@ export default function App() {
                   <input min="1" max="64" value={speed} disabled={!controls.move} type="range" onChange={(event) => setSpeed(Number(event.target.value))} />
                 </label>
 
+                {hybrid && activeCamera.streamChannel !== 1 && hasSecondaryLens && (
+                  <p className="control-hint">Select Zoom above the video to adjust hybrid zoom.</p>
+                )}
+                {hybrid && canReadZoom && !canZoom && controls.zoom && (
+                  <p className="control-hint">Waiting for the camera's hybrid zoom range.</p>
+                )}
+                {!controls.zoom && canReadZoom && zoomKnown && (
+                  <span>Zoom position {hybrid ? zoomPositionLabel(opticalZoomPosition, zoomRange, true) : opticalZoomPosition} (read only)</span>
+                )}
                 {canZoom && (
                   <label className="slider-label zoom-position-control">
-                    <span>Optical zoom</span>
-                    <strong>{zoomPositionLabel(opticalZoomPosition, zoomRange)}</strong>
+                    <span>{hybrid ? 'Hybrid zoom' : 'Optical zoom'}</span>
+                    <strong>{zoomPositionLabel(opticalZoomPosition, zoomRange, hybrid)}</strong>
                     <input
                       min={zoomRange.min}
                       max={zoomRange.max}
-                      step="1"
+                      step={hybrid ? hybridZoomStep : 1}
+                      aria-valuetext={hybrid ? zoomPositionLabel(opticalZoomPosition, zoomRange, true) : undefined}
                       value={clamp(opticalZoomPosition, zoomRange.min, zoomRange.max)}
                       type="range"
                       onChange={(event) => queueZoomPosition(Number(event.target.value))}
@@ -1340,30 +1452,42 @@ export default function App() {
                 )}
 
                 <div className="quick-row">
-                  <button
-                    disabled={!controls.zoom}
-                    onMouseDown={() => startZoomHold('out')}
-                    onMouseUp={stopZoomHold}
-                    onMouseLeave={stopZoomHold}
-                    title="Zoom out (hold)"
-                  >
-                    <ZoomOut size={18} />
-                  </button>
-                  <button
-                    disabled={!controls.zoom}
-                    onMouseDown={() => startZoomHold('in')}
-                    onMouseUp={stopZoomHold}
-                    onMouseLeave={stopZoomHold}
-                    title="Zoom in (hold)"
-                  >
-                    <ZoomIn size={18} />
-                  </button>
-                  <button disabled={!activeCamera} onClick={() => { void testCamera(); if (isReolinkCamera && activeCamera) void loadCameraProfile(activeCamera.id); }} title="Refresh presets">
+                  {(['out', 'in'] as const).map(direction => {
+                    const icon = direction === 'in' ? <ZoomIn size={18} /> : <ZoomOut size={18} />;
+                    const atLimit = direction === 'in' ? opticalZoomPosition >= zoomRange.max : opticalZoomPosition <= zoomRange.min;
+                    return hybrid ? (
+                      <button key={direction} title={`Zoom ${direction} (0.1×)`} disabled={!canZoom || atLimit}
+                        onClick={() => nudgeCameraZoom(direction === 'in' ? 1 : -1)}>{icon}</button>
+                    ) : (
+                      <button key={direction} title={`Zoom ${direction} (hold)`} disabled={!controls.zoom}
+                        onMouseDown={() => startZoomHold(direction)} onMouseUp={stopZoomHold} onMouseLeave={stopZoomHold}>
+                        {icon}
+                      </button>
+                    );
+                  })}
+                  <button disabled={!activeCamera} onClick={() => void testCamera()} title="Refresh presets">
                     {busy ? <Loader2 className="spin" size={18} /> : <RotateCcw size={18} />}
                   </button>
                 </div>
 
-                <label className="slider-label">
+                {controls.preciseFocus && !modalOpen && isStreamEnabled && !systemSuspended && (
+                  <PreciseFocus cameraId={activeCamera.id} owner={cameraWork} reading={focusReading}
+                    autoFocus={controls.autoFocus ? startAutoFocus : undefined} focusing={focusing}
+                    onManualFocus={panTiltFocus.cancel}
+                    confirmed={value => {
+                      cameraWork.capture('zoom-read');
+                      setFocusReading(value);
+                    }}
+                    failed={reportCameraError} />
+                )}
+                {canFocusAfterMove && (
+                  <label className="focus-after-move">
+                    <input type="checkbox" checked={panTiltFocus.enabled}
+                      onChange={event => panTiltFocus.toggle(event.target.checked)} />
+                    Autofocus after pan or tilt
+                  </label>
+                )}
+                {!hybrid && !controls.preciseFocus && <label className="slider-label">
                   <span>Focus</span>
                   <strong>{focusSpeed}</strong>
                   <input
@@ -1377,14 +1501,13 @@ export default function App() {
                     onTouchEnd={stopFocus}
                     onKeyUp={stopFocus}
                   />
-                </label>
-                <div className="quick-row">
-                  <button disabled={!controls.focus} onClick={() => void send({ kind: 'focus', direction: 'near', speed: focusSpeed })} title="Focus near">
-                    <Focus size={18} />
-                  </button>
-                  <button disabled={!controls.focus} onClick={() => void send({ kind: 'focus', direction: 'far', speed: focusSpeed })} title="Focus far">
-                    <Eye size={18} />
-                  </button>
+                </label>}
+                <div className={hybrid || controls.preciseFocus ? 'standalone-preset' : 'quick-row'}>
+                  {!hybrid && !controls.preciseFocus && (['near', 'far'] as const).map((direction) => (
+                    <FocusButton key={direction} direction={direction} disabled={!controls.focus}
+                      start={() => void send({ kind: 'focus', direction, speed: focusSpeed })}
+                      stop={() => void stopHeldPtz()} />
+                  ))}
                   <button disabled={!controls.presetWrite || busy} onClick={openPresetDialog} title="Save current PTZ preset">
                     Save preset
                   </button>
@@ -1404,6 +1527,8 @@ export default function App() {
                 <div className="panel-body">
 
             <div className="device-info">
+              {profile.device?.name && profile.device.name !== activeCamera?.name && <span>Device {profile.device.name}</span>}
+              {lastApi && <span>API response {new Date(lastApi).toLocaleTimeString()}</span>}
               {profile.device?.firmware && <span>FW {profile.device.firmware}</span>}
               {profile.channels.length > 0 && <span>{profile.channels.filter((channel) => channel.online).length}/{profile.channels.length} channels online</span>}
             </div>
@@ -1421,48 +1546,46 @@ export default function App() {
               </label>
             )}
 
-            {controls.light && whiteLed && (
+            {whiteLed && (
               <div className="light-controls">
-                {whiteLed.supportsModes ? (
-                  <div className="segmented-control" aria-label="Spotlight mode">
-                    <button className={whiteLed.mode === 0 ? 'selected' : ''} onClick={() => void setCameraLightMode(0)}>
-                      Off
-                    </button>
-                    <button className={whiteLed.mode === 1 ? 'selected' : ''} onClick={() => void setCameraLightMode(1)}>
-                      Auto
-                    </button>
-                    <button className={whiteLed.mode === 3 ? 'selected' : ''} onClick={() => void setCameraLightMode(3)}>
-                      Schedule
-                    </button>
-                  </div>
-                ) : (
+                <div className="control-row">
+                  <span>Spotlight{!controls.light && !controls.lightBrightness && !controls.lightMode ? ' (read only)' : ''}</span>
+                  <strong role="status">{whiteLed.enabled === undefined ? 'Unknown' : whiteLed.enabled ? 'On' : 'Off'}</strong>
+                </div>
+                {controls.light && (whiteLed.enabled !== undefined || whiteLed.supportsSwitch) && (
                   <div className="segmented-control" aria-label="Spotlight">
-                    <button className={whiteLed.enabled ? 'selected' : ''} onClick={() => void setLegacyCameraLight(true)}>
-                      Light on
-                    </button>
-                    <button className={!whiteLed.enabled ? 'selected' : ''} onClick={() => void setLegacyCameraLight(false)}>
-                      Off
-                    </button>
+                    <button aria-pressed={whiteLed.enabled === true} className={whiteLed.enabled === true ? 'selected' : ''}
+                      onClick={() => changeSpotlight({ enabled: true })}>Light on</button>
+                    <button aria-pressed={whiteLed.enabled === false} className={whiteLed.enabled === false ? 'selected' : ''}
+                      onClick={() => changeSpotlight({ enabled: false })}>Light off</button>
                   </div>
                 )}
-                {whiteLed.supportsBrightness && (
+                {whiteLed.supportsBrightness && whiteLed.brightness !== undefined && (
                   <label className="slider-label">
-                    <span>Light</span>
-                    <strong>{whiteLed.brightness ?? 0}%</strong>
-                    <input
-                      min="0"
-                      max="100"
-                      value={whiteLed.brightness ?? 0}
-                      type="range"
-                      onChange={(event) => void setCameraLightBrightness(Number(event.target.value))}
+                    Light
+                    <strong>{whiteLed.brightness}%</strong>
+                    <input min="0" max="100" value={whiteLed.brightness} type="range"
+                      disabled={!controls.lightBrightness}
+                      onChange={(event) => changeSpotlight({ brightness: Number(event.target.value) }, 150)}
                     />
                   </label>
                 )}
-                <small className="control-hint">
-                  {whiteLed.supportsModes
-                    ? "Off keeps the spotlight dark so IR night vision works. Auto turns it on at motion during night. Schedule follows the camera's own timer."
-                    : 'Some cameras require an admin user to change the light.'}
-                </small>
+                {controls.lightMode && !!whiteLed.modes?.length ? (
+                  <>
+                    <small className="control-hint">Automatic lighting</small>
+                    <div className="segmented-control spotlight-modes" aria-label="Spotlight mode">
+                      {([0, 1, 3] as const).map(mode => (
+                        <button key={mode} disabled={!whiteLed.modes?.includes(mode)}
+                          className={whiteLed.mode === mode ? 'selected' : ''}
+                          onClick={() => changeSpotlight({ mode })}>
+                          {mode === 0 ? 'Off' : mode === 1 ? 'Auto' : 'Schedule'}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : whiteLed.mode !== undefined && (
+                  <small className="control-hint">Automatic lighting · {whiteLed.mode === 0 ? 'Off' : whiteLed.mode === 1 ? 'Auto' : whiteLed.mode === 3 ? 'Schedule' : whiteLed.mode}</small>
+                )}
               </div>
             )}
 
@@ -1531,6 +1654,21 @@ export default function App() {
           onMouseLeave={stopVideoPointer}
           onWheelCapture={handleWheel}
         >
+          {activeCamera && isStreamEnabled && !systemSuspended && (streamFailure || playback.state === 'stalled' || playback.state === 'error' || tlsProblem?.owner === cameraWork) && (
+            <div className="playback-alert" onMouseDown={(event) => event.stopPropagation()}>
+              {(streamFailure || playback.state === 'stalled' || playback.state === 'error') && (
+                <div role="alert"><strong>{playbackText}</strong>
+                  {playback.lastFrame && <span>Last frame {new Date(playback.lastFrame).toLocaleTimeString()}</span>}
+                  <button type="button" onClick={reconnectStream} disabled={busy}>Retry video</button>
+                </div>
+              )}
+          {activeCamera && tlsProblem?.owner === cameraWork && <div className="certificate-problem" role="alert" onMouseDown={(event) => event.stopPropagation()}>
+            <strong>{tlsProblem.protocol === 'HTTPS' ? 'Camera controls need certificate approval.' : 'Stream certificate needs approval.'}</strong>
+            <span>{tlsProblem.protocol === 'HTTPS' ? 'Video may still work because it uses a separate connection. ' : ''}Inspect the certificate, verify its fingerprint, then save the camera. A changed certificate must be verified again.</span>
+            <button type="button" onClick={() => editCamera(activeCamera, true)}>Review {tlsProblem.protocol} certificate</button>
+          </div>}
+            </div>
+          )}
           {activeCamera && !snapshotUrl && !isStreamEnabled && <ClickZoneOverlay />}
           {activeCamera ? (
             isStreamEnabled && snapshotUrl && snapshotUrl.includes('/stream.html') ? (
@@ -1606,16 +1744,13 @@ export default function App() {
             ))}
             {activeCamera && presets.length === 0 && <span className="hint">No presets loaded yet. Press Test/refresh.</span>}
           </div>
-          <div className={`stream-detail ${streamFailure || playback.state === 'error' || playback.state === 'stalled' ? 'bad' : playback.state === 'live' ? 'ok' : ''}`} role="status" aria-label="Playback status">{streamDetail}</div>
+          <div className={`stream-detail ${streamFailure || playback.state === 'error' || playback.state === 'stalled' ? 'bad' : playback.state === 'live' ? 'ok' : ''}`} role="status" aria-label="Playback status">{streamDetail}
+            {snapshotUrl && <span> · {snapshotUrl === fallbackUrl ? 'MJPEG fallback' : snapshotUrl.includes('/stream.html') ? 'RTSP player' : 'MJPEG'}
+              {playback.attempts ? ' · Restarts ' + playback.attempts : ''}</span>}</div>
           {status?.scope && <span className={`camera-test-result ${status.scope === 'unverified' ? '' : status.ok ? 'ok' : 'bad'}`} aria-label="Camera test result">{status.message}</span>}
           <div className={`status ${configurationError ? 'bad' : ''}`}>
             {configurationError || message || (status?.scope ? '' : status?.message) || (!activeCamera ? 'No camera' : '')}
           </div>
-          {activeCamera && tlsProblem?.owner === cameraWork && <div className="certificate-problem" role="alert">
-            <strong>{tlsProblem.protocol === 'HTTPS' ? 'Camera controls need certificate approval.' : 'Stream certificate needs approval.'}</strong>
-            <span>{tlsProblem.protocol === 'HTTPS' ? 'Video may still work because it uses a separate connection. ' : ''}Inspect the certificate, verify its fingerprint, then save the camera. A changed certificate must be verified again.</span>
-            <button type="button" onClick={() => editCamera(activeCamera, true)}>Review {tlsProblem.protocol} certificate</button>
-          </div>}
         </footer>
       </section>
 
@@ -1632,9 +1767,9 @@ export default function App() {
           <span><kbd>←</kbd> <kbd>↑</kbd> <kbd>↓</kbd> <kbd>→</kbd>, <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>, or the numpad moves PTZ cameras.</span>
           <span><kbd>1</kbd>-<kbd>9</kbd> recalls PTZ preset 1-9. <kbd>0</kbd> recalls preset 10.</span>
           <span><kbd>+</kbd> and <kbd>-</kbd> adjust PTZ speed.</span>
-          <span>Numpad <kbd>/</kbd> and <kbd>*</kbd> adjust optical zoom in larger steps.</span>
+          <span>Numpad <kbd>/</kbd> and <kbd>*</kbd> adjust optical zoom or step TrackMix WiFi hybrid zoom by 0.1×.</span>
           <span>Numpad <kbd>,</kbd> toggles camera audio mute.</span>
-          <span>The PTZ optical zoom slider sets the camera zoom position directly when supported.</span>
+          <span>Use the PTZ zoom slider to set magnification. Select Zoom on TrackMix WiFi to adjust the tracking view.</span>
           <span><strong>MSE</strong> means Media Source Extensions. It is the browser player go2rtc often uses when audio compatibility is better than RTC.</span>
           <span><strong>RTC</strong> means WebRTC. It is usually the lowest-latency player.</span>
         </div>
@@ -1660,7 +1795,7 @@ export default function App() {
                   .finally(() => setExportingDiagnostics(false));
               }}>Save diagnostics...</button>
             </div>
-            <p className="muted-text">The report includes app/runtime versions and camera setting categories. It excludes camera addresses, names, usernames, credentials, images and logs. Nothing is uploaded.</p>
+            <p className="muted-text">The report includes app/runtime versions, camera setting categories and aggregate counts of video and camera profile checks. It excludes camera addresses, names, usernames, credentials, images and logs. Nothing is uploaded.</p>
             {diagnosticStatus && <p role="status">{diagnosticStatus}</p>}
             <section className="donation-section">
               <h3>Support development</h3>
@@ -1741,75 +1876,9 @@ export default function App() {
       )}
 
       {showSettings && (
-        <Modal title={editingId ? 'Edit camera' : 'Add camera'} onClose={closeSettings}>
-          <form className="settings-modal" onMouseDown={(event) => event.stopPropagation()} onSubmit={(event) => void saveCamera(event)}>
-            <div className="modal-heading">
-              <h2>{editingId ? 'Edit camera' : 'Add camera'}</h2>
-              <button type="button" className="icon-button" aria-label="Close camera settings" onClick={closeSettings}>
-                ×
-              </button>
-            </div>
-            {!editingId && (
-              <CameraDiscovery existingHosts={existingCameraHosts} onSelect={useDiscoveredCamera} />
-            )}
-            <div className="form-grid">
-              <label>Camera type<select value={form.kind} onChange={(event) => setCameraKind(event.target.value as CameraInput['kind'])}><option value="reolink">Reolink LAN camera</option><option value="panasonic">Panasonic legacy MJPEG</option><option value="generic">Generic RTSP/RTSPS stream</option></select></label>
-              <label>Name<span className="input-action"><input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /><button type="button" onClick={() => void fetchCameraName()} disabled={busy}>Fetch</button></span></label>
-              <label>IP / host<input readOnly={form.kind === 'generic'} value={form.host} onChange={(event) => setForm({ ...form, host: event.target.value, httpsTrust: undefined, allowInsecureOnvif: false })} /></label>
-              <label>Protocol<select value={form.protocol} onChange={(event) => setForm({ ...form, protocol: event.target.value as 'http' | 'https', httpsTrust: undefined })}><option>http</option><option>https</option></select></label>
-              <label>HTTP port<input type="number" value={form.httpPort} onChange={(event) => setForm({ ...form, httpPort: Number(event.target.value), httpsTrust: undefined })} /></label>
-              {form.kind === 'generic' ? (
-                <label className="wide-field">Stream URL
-                  <input type="password" autoComplete="new-password" spellCheck={false} value={form.streamUrl ?? ''}
-                    placeholder={editingId && state.cameras.find((camera) => camera.id === editingId)?.hasStreamUrl ? 'Leave blank to keep saved URL' : 'rtsp:// or rtsps:// address'}
-                    onChange={(event) => setForm({ ...form, streamUrl: event.target.value, rtspsTrust: undefined, host: inferHostFromStreamUrl(event.target.value) || form.host })} />
-                  <small>{editingId && state.cameras.find((camera) => camera.id === editingId)?.hasStreamUrl
-                    ? 'A stream URL is saved. Leave this field blank to keep it, or enter a complete replacement.'
-                    : 'The complete address is stored encrypted for this OS account.'}</small>
-                </label>
-              ) : form.kind === 'reolink' ? (
-                <>
-                  <label>RTSP port<input type="number" value={form.rtspPort} onChange={(event) => setForm({ ...form, rtspPort: Number(event.target.value) })} /></label>
-                  <label>Control channel<input type="number" min="0" value={form.channel} onChange={(event) => setForm({ ...form, channel: Number(event.target.value) })} /></label>
-                  <label>View channel<input type="number" min="0" value={form.streamChannel} onChange={(event) => setForm({ ...form, streamChannel: Number(event.target.value) })} /></label>
-                  <label>Lens controls<select value={form.lensMode ?? 'auto'} onChange={(event) => setForm({ ...form, lensMode: event.target.value as CameraInput['lensMode'] })}><option value="auto">Auto (reported model)</option><option value="single">Single / NVR channel</option><option value="dual">Dual lens (Wide 0 / Zoom 1)</option></select></label>
-                </>
-              ) : (
-                <>
-                  <label className="wide-field">MJPEG path<input value={form.mjpegPath ?? ''} onChange={(event) => setForm({ ...form, mjpegPath: event.target.value })} /></label>
-                  <label className="wide-field">PTZ path<input value={form.ptzPath ?? ''} onChange={(event) => setForm({ ...form, ptzPath: event.target.value })} /></label>
-                </>
-              )}
-              {form.kind !== 'generic' && (
-                <>
-                  <label>Username<input value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value })} /></label>
-                  <label>Password<input type="password" value={form.password} placeholder={editingId ? 'Enter to replace saved password' : ''} onChange={(event) => setForm({ ...form, password: event.target.value })} /></label>
-                </>
-              )}
-            </div>
-            {form.kind !== 'generic' && form.protocol === 'https' && <CameraTlsSettings highlighted={highlightCertificate} key={editingId ?? 'new'} target={form} trust={form.httpsTrust} onChange={(httpsTrust) => setForm((current) => ({ ...current, httpsTrust }))} />}
-            {form.kind === 'generic' && <CameraTlsSettings highlighted={highlightCertificate} key={`stream-${editingId ?? 'new'}`} stream={{ url: form.streamUrl ?? '', cameraId: editingId }} trust={form.rtspsTrust} onChange={(rtspsTrust) => setForm((current) => ({ ...current, rtspsTrust }))} />}
-            {form.kind === 'reolink' && <section className="camera-onvif" aria-label="ONVIF fallback">
-              <label className="check-row">
-                <input type="checkbox" checked={form.allowInsecureOnvif === true} onChange={(event) => setForm({ ...form, allowInsecureOnvif: event.target.checked })} />
-                Allow unencrypted ONVIF PTZ fallback
-              </label>
-              <p>Enable only on a trusted local network if Reolink API movement fails. ONVIF sends authentication data and camera commands over HTTP, even when HTTPS is selected above. Certificate errors never trigger this fallback.</p>
-              {form.allowInsecureOnvif === true && <label>ONVIF HTTP port<input type="number" min="1" max="65535" value={form.onvifPort ?? 8000} onChange={(event) => setForm({ ...form, onvifPort: Number(event.target.value) })} /></label>}
-            </section>}
-            {form.kind === 'reolink' && (
-              <label className="check-row wide-field">
-                <input type="checkbox" checked={form.lowLatency} onChange={(event) => setForm({ ...form, lowLatency: event.target.checked })} />
-                Start this camera on Low/Fluent
-              </label>
-            )}
-            <div className="modal-actions">
-              {activeCamera && <button type="button" onClick={() => editCamera(activeCamera)}>Edit active</button>}
-              <button type="submit" disabled={busy}>{busy ? 'Saving...' : highlightCertificate ? 'Save camera and retry' : 'Save camera'}</button>
-            </div>
-            {(configurationError || message) && <p className="form-message">{configurationError || message}</p>}
-          </form>
-        </Modal>
+        <CameraSettings {...{ form, setForm, editingId, activeCamera, existingCameraHosts, useDiscoveredCamera,
+          busy, highlightCertificate, configurationError, message, closeSettings, editCamera, saveCamera, fetchCameraName, setCameraKind }}
+          hasStreamUrl={state.cameras.find((camera) => camera.id === editingId)?.hasStreamUrl} />
       )}
     </main>
   );
@@ -1872,19 +1941,12 @@ function cameraSubtitle(camera: CameraConfig, hasSecondaryLens: boolean): string
   return `${hasSecondaryLens ? ((camera.streamChannel ?? 0) === 1 ? 'Zoom lens' : 'Wide lens') : 'Camera'} · ${camera.lowLatency ? 'Low/Fluent' : 'High/Clear'}`;
 }
 
-function zoomPositionLabel(position: number, range: ZoomRange): string {
+function zoomPositionLabel(position: number, range: ZoomRange, hybrid = false): string {
+  if (hybrid && isHybridZoomRange(range)) return `${(position / hybridZoomUnit).toFixed(1)}×`;
   const span = range.max - range.min;
   if (span <= 0) return '0%';
   const percent = Math.round((clamp(position, range.min, range.max) - range.min) / span * 100);
   return `${percent}%`;
-}
-
-function inferHostFromStreamUrl(value: string): string {
-  try {
-    return new URL(value).hostname;
-  } catch {
-    return value.replace(/^[a-z]+:\/\//i, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
-  }
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -1970,7 +2032,7 @@ function formatStreamInfo(info?: StreamInfo): string {
     info.bitrateKbps ? `${info.bitrateKbps} Kbps` : '',
     info.codec?.toUpperCase() ?? '',
   ].filter(Boolean);
-  return parts.length ? ` · ${parts.join(' · ')}` : '';
+  return parts.length ? ` · Configured ${parts.join(' · ')}` : '';
 }
 
 createRoot(document.getElementById('root')!).render(<App />);

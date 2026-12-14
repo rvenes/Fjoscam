@@ -83,9 +83,9 @@ describe('parseIrLights', () => {
     expect(parseIrLights(item)).toEqual({ mode: 'auto', options: ['auto', 'off'] });
   });
 
-  it('falls back to all options when the camera does not report a range', () => {
+  it('offers only the observed mode when the camera does not report a range', () => {
     const item = { value: { IrLights: { state: 'Off' } } };
-    expect(parseIrLights(item)).toEqual({ mode: 'off', options: ['auto', 'on', 'off'] });
+    expect(parseIrLights(item)).toEqual({ mode: 'off', options: ['off'] });
   });
 
   it('returns undefined when the response has no usable data', () => {
@@ -97,7 +97,7 @@ describe('normalizeWhiteLed', () => {
   it.each([null, {}, [], true, -1, 101, NaN, Infinity, '50'])('does not expose invalid brightness %j', (bright) => {
     const raw: unknown = { bright, mode: 3 };
     expect(normalizeWhiteLed(raw as Parameters<typeof normalizeWhiteLed>[0]))
-      .toMatchObject({ brightness: undefined, supportsBrightness: false, mode: 3, enabled: true });
+      .toMatchObject({ brightness: undefined, supportsBrightness: false, mode: 3, enabled: undefined });
   });
   it.each(['', ' ', '-1', -1, 1.5, NaN, Infinity, {}, null])('uses state when mode is malformed: %j', (mode) => {
     const raw: unknown = { mode, state: 1 };
@@ -106,21 +106,22 @@ describe('normalizeWhiteLed', () => {
   });
   it('keeps numeric mode strings and uses the next valid brightness alias', () => {
     expect(normalizeWhiteLed({ mode: '3', bright: NaN, brightness: 50, Bright: 60 }))
-      .toMatchObject({ mode: 3, enabled: true, brightness: 50, supportsBrightness: true, supportsModes: true });
+      .toMatchObject({ mode: 3, enabled: undefined, brightness: 50, supportsBrightness: true, supportsModes: true });
     expect(normalizeWhiteLed({ mode: '0', Bright: 0 }))
-      .toMatchObject({ enabled: false, brightness: 0, supportsBrightness: true });
+      .toMatchObject({ enabled: undefined, supportsSwitch: false, brightness: 0, supportsBrightness: true });
   });
-  it('treats mode as the source of truth, not the read-only state field', () => {
+  it('reports a dark lamp while its schedule is configured', () => {
     // Captured from TrackMix: schedule mode active although state says 0.
     const value = { bright: 0, channel: 0, mode: 3, state: 0 };
     const result = normalizeWhiteLed(value);
-    expect(result.enabled).toBe(true);
+    expect(result.enabled).toBe(false);
     expect(result.mode).toBe(3);
   });
 
-  it('reports mode 0 as disabled even when state claims lit', () => {
+  it('reports a manually lit lamp even with automatic lighting off', () => {
     const result = normalizeWhiteLed({ bright: 60, mode: 0, state: 1 });
-    expect(result.enabled).toBe(false);
+    expect(result.enabled).toBe(true);
+    expect(result.mode).toBe(0);
     expect(result.brightness).toBe(60);
     expect(result.supportsBrightness).toBe(true);
   });

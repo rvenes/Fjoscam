@@ -58,6 +58,7 @@ beforeEach(async () => {
     const path = join(root, binary.path); await mkdir(dirname(path), { recursive: true }); await writeFile(path, bytes);
   }
   await writeFile(join(root, 'LICENSE'), await readFile('vendor/go2rtc/LICENSE'));
+  await cp('vendor/go2rtc/player', join(root, 'player'), { recursive: true });
   await cp('vendor/go2rtc/notices', join(root, 'notices'), { recursive: true });
   await cp('vendor/go2rtc/THIRD-PARTY-NOTICES.md', join(root, 'THIRD-PARTY-NOTICES.md'));
   await saveInventory();
@@ -66,7 +67,7 @@ beforeEach(async () => {
 
 describe('offline vendor integrity gate', () => {
   it('accepts the complete declared platform matrix', async () => {
-    await expect(verifyVendor(root)).resolves.toMatchObject({ version: '1.9.14', verified: manifest.binaries.map((binary) => binary.path) });
+    await expect(verifyVendor(root)).resolves.toMatchObject({ version: '1.9.15', verified: manifest.binaries.map((binary) => binary.path) });
   });
   it('rejects changed bytes even when file size is unchanged', async () => {
     await writeFile(join(root, manifest.binaries[0].path), Buffer.alloc(manifest.binaries[0].bytes, 0));
@@ -134,7 +135,7 @@ describe('offline vendor integrity gate', () => {
 describe('Go build information reader', () => {
   it('reads inline metadata without executing the binary', () => {
     const result = readGoBuildInfo(fixture(manifest.binaries[0]));
-    expect(result.dependencies).toHaveLength(34);
+    expect(result.dependencies).toHaveLength(36);
     expect(result.settings.GOOS).toBe('windows');
   });
   it.each(['truncated', 'unsupported', 'unaligned', 'missing magic', 'unbounded length'])('rejects %s binary metadata', (kind) => {
@@ -161,7 +162,7 @@ describe('platform-specific vendor packaging before signing', () => {
       packager: { projectDir, getResourcesDir: (out) => platform === 'darwin' ? join(out, 'Fjoscam.app/Contents/Resources') : join(out, 'resources') } };
     const destination = join(context.packager.getResourcesDir(context.appOutDir), 'app.asar.unpacked/vendor/go2rtc');
     await mkdir(destination, { recursive: true });
-    for (const file of ['LICENSE', 'manifest.json', 'modules.json', 'THIRD-PARTY-NOTICES.md', 'notices']) {
+    for (const file of ['LICENSE', 'manifest.json', 'modules.json', 'THIRD-PARTY-NOTICES.md', 'notices', 'player']) {
       await cp(join(root, file), join(destination, file), { recursive: true });
     }
     return { context, destination };

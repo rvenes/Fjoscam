@@ -1,3 +1,7 @@
+import { createServer } from 'node:net';
+import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
+import { lstat, readFile } from 'node:fs/promises';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -106,6 +110,7 @@ export class Go2RtcBridge {
     if (this.closed) return status('stopped');
     const known = isPlayerUrl(pageUrl) ? this.registered.get(new URL(pageUrl).searchParams.get('src')!) : undefined;
     if (!known) return status('failed', 'stream-invalidated');
+    if (this.relay.certificateRejected(known.id)) return status('failed', 'certificate');
     if (this.isRunning() && known.generation === this.generation) {
       // A short-lived successful restart must not replenish a crash loop.
       if (Date.now() - this.readySince >= 60_000) this.recoveryAttempts = 0;
@@ -133,7 +138,7 @@ export class Go2RtcBridge {
       if ((this.revisions.get(cameraId) ?? 0) !== revision) throw new Error('Camera settings changed. Open the stream again.');
     };
     checkCurrent();
-    await logBridge(`get stream camera=${cameraId}`);
+    await logBridge('Local stream request.');
     const camera = await this.store.getCameraWithSecret(cameraId);
     checkCurrent();
     if (camera.kind === 'panasonic') throw new Error('Panasonic cameras use MJPEG playback.');
@@ -151,6 +156,7 @@ export class Go2RtcBridge {
         const socket = await connectRtsps(rtspsEndpoint(source), camera.rtspsTrust, abort.signal);
         socket.destroy();
         checkCurrent();
+        if (this.relay.certificateRejected(cameraId)) this.relay.revoke(cameraId);
         const transport = await this.relay.register(cameraId, source, camera.rtspsTrust);
         try { checkCurrent(); } catch (error) { this.relay.revoke(cameraId); throw error; }
         source += `#transport=${transport}`;
@@ -164,7 +170,7 @@ export class Go2RtcBridge {
     checkCurrent();
     if (!this.started || this.process !== child) throw new Error('go2rtc exited while registering the stream.');
     this.registered.set(streamName, { id: cameraId, generation: this.generation });
-    await logBridge(`stream registered name=${streamName}`);
+    await logBridge('Local stream request.');
     return {
       mode: 'webrtc',
       streamName,
@@ -207,6 +213,7 @@ export class Go2RtcBridge {
     if (this.recycling) return this.recycling.then(() => this.start());
     if (this.starting) return this.starting;
     if (this.started && this.process) return Promise.resolve();
+    if (this.process) return this.recycle().then(() => this.start());
     this.starting = this.startProcess().finally(() => { this.starting = null; });
     return this.starting;
   }
@@ -216,8 +223,22 @@ export class Go2RtcBridge {
       const executable = resolveGo2RtcPath();
       if (!executable) throw new Error('go2rtc binary was not found.');
 
-      const configPath = await writeConfig();
-      await logBridge(`start executable=${executable} config=${configPath}`);
+      const root = dirname(dirname(executable));
+      if (app.isPackaged) {
+        if (!(await lstat(executable)).isFile()) throw new Error('Invalid packaged video service.');
+        // macOS signs the nested executable after the vendor verification hook.
+        if (process.platform === 'win32') {
+          const manifest = JSON.parse(await readFile(join(root, 'manifest.json'), 'utf8'));
+          const expected = manifest.binaries.find((b: { path: string }) => b.path === 'win64/go2rtc.exe');
+          if (createHash('sha256').update(await readFile(executable)).digest('hex') !== expected?.sha256) {
+            throw new Error('Packaged video service integrity check failed.');
+          }
+        }
+      }
+      const configPath = await writeConfig(join(root, 'player'));
+      await logBridge('Starting local video service.');
+      await checkLocalPort(API_PORT);
+      await checkLocalPort(WEBRTC_PORT);
       if (this.closed || this.recycling) throw new Error('go2rtc bridge is stopping or releasing a stream.');
       this.process = spawn(executable, ['-config', configPath], {
         windowsHide: true,
@@ -265,6 +286,7 @@ export class Go2RtcBridge {
       }
       throw new Error('go2rtc bridge did not start. The local port may be in use.');
     } catch (error) {
+      if (error instanceof Error && error.message.includes('port is already in use')) this.lastFailure = 'port-in-use';
       const child = this.process;
       if (child) await terminateChild(child);
       if (this.process === child) this.process = null;
@@ -296,7 +318,15 @@ function normalizeGenericStreamUrl(value: string): string {
   }
 }
 
-async function writeConfig(): Promise<string> {
+function checkLocalPort(port: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer(socket => socket.destroy());
+    probe.once('error', () => reject(new Error('Local video port is already in use.')));
+    probe.listen({ port, host: '127.0.0.1', exclusive: true }, () => probe.close(() => resolve()));
+  });
+}
+
+async function writeConfig(player: string): Promise<string> {
   const dir = join(app.getPath('userData'), 'go2rtc');
   await mkdir(dir, { recursive: true });
   const configPath = join(dir, 'go2rtc.yaml');
@@ -305,6 +335,7 @@ async function writeConfig(): Promise<string> {
     [
       'api:',
       `  listen: "127.0.0.1:${API_PORT}"`,
+      '  static_dir: ' + JSON.stringify(player),
       '  username: fjoscam',
       '  password: "${FJOSCAM_BRIDGE_PASSWORD}"',
       '  local_auth: true',
@@ -312,6 +343,7 @@ async function writeConfig(): Promise<string> {
       'rtsp:',
       '  listen: ""',
       'webrtc:',
+      '  ice_servers: []',
       `  listen: "127.0.0.1:${WEBRTC_PORT}"`,
       'streams:',
       '',
@@ -383,6 +415,7 @@ function resolveGo2RtcPath(): string | undefined {
     join(app.getAppPath(), 'vendor', 'go2rtc', platformDir, executable),
     join(process.cwd(), 'vendor', 'go2rtc', platformDir, executable),
   ];
+  if (app.isPackaged) return existsSync(candidates[0]) ? candidates[0] : undefined;
   return candidates.find((candidate) => !candidate.includes('app.asar\\') && !candidate.includes('app.asar/') && existsSync(candidate));
 }
 

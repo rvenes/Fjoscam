@@ -27,6 +27,21 @@ describe('playback health state', () => {
     await act(async () => release({ ...running, bridge: { state: 'running', generation: 3, attempts: 2 } }));
     expect(onRecovered).toHaveBeenCalledOnce();
   });
+  it('reopens a frozen player once, only after live frames and with permission', async () => {
+    vi.useFakeTimers();
+    const onRecovered = vi.fn();
+    const sample: PlaybackSample = { ...empty, bridge: { state: 'running', generation: 1, attempts: 0 }, frames: 2, frameAgeMs: 0 };
+    const read = vi.fn().mockResolvedValue(sample);
+    Object.defineProperty(window, 'fjoscam', { configurable: true, value: { getPlaybackHealth: read } });
+    const view = renderHook(({ allowed }) => usePlaybackHealth('A', true, onRecovered, allowed), { initialProps: { allowed: false } });
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    read.mockResolvedValue({ ...sample, frameAgeMs: 21000 });
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(onRecovered).not.toHaveBeenCalled();
+    view.rerender({ allowed: true });
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    expect(onRecovered).toHaveBeenCalledOnce();
+  });
   it('requires frames, distinguishes timeout/stall, and recovers on fresh frames', () => {
     expect(playbackHealth(empty, 100).state).toBe('waiting');
     expect(playbackHealth(empty, 15000).state).toBe('stalled');
@@ -42,9 +57,12 @@ describe('playback health state', () => {
     const read = vi.fn().mockImplementationOnce(() => new Promise<PlaybackSample>((resolve) => { release = resolve; })).mockResolvedValue(empty);
     Object.defineProperty(window, 'fjoscam', { configurable: true, value: { getPlaybackHealth: read } });
     const view = renderHook(({ url, enabled }) => usePlaybackHealth(url, enabled), { initialProps: { url: 'A', enabled: true } });
-    await act(async () => vi.advanceTimersByTimeAsync(6000));
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
     expect(read).toHaveBeenCalledTimes(1);
     expect(view.result.current.text).toContain('not responding');
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(view.result.current.state).toBe('waiting');
     await act(async () => view.rerender({ url: 'B', enabled: true }));
     await act(async () => release({ ...empty, frames: 9, frameAgeMs: 0 }));
     expect(view.result.current.state).toBe('waiting');

@@ -2,36 +2,40 @@ import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
 import type { CameraDiscoveryReport, CameraDiscoveryResult } from '../shared/types';
 
-type SearchState = { phase: 'searching' } | { phase: 'ready'; report: CameraDiscoveryReport } | { phase: 'error'; message: string };
+type SearchState = { phase: 'idle' } | { phase: 'searching' } | { phase: 'ready'; report: CameraDiscoveryReport } | { phase: 'error'; message: string };
 
 export function CameraDiscovery({ existingHosts, onSelect }: {
   existingHosts: ReadonlySet<string>;
   onSelect: (camera: CameraDiscoveryResult) => void;
 }) {
-  const [search, setSearch] = useState<SearchState>({ phase: 'searching' });
+  const [search, setSearch] = useState<SearchState>({ phase: 'idle' });
   const revision = useRef(0);
+  const scanning = useRef(false);
   const discoveryBusy = search.phase === 'searching';
   const discoveredCameras = search.phase === 'ready' ? search.report.cameras : [];
   const discoveryNetworks = search.phase === 'ready' ? search.report.networks : [];
   const count = discoveredCameras.length;
-  const discoveryMessage = search.phase === 'error' ? search.message : discoveryBusy ? 'Searching local network...' : count > 0
+  const discoveryMessage = search.phase === 'idle' ? 'Search this local network or enter a camera manually.' : search.phase === 'error' ? search.message : discoveryBusy ? 'Searching local network...' : count > 0
     ? `Found ${count} possible camera${count === 1 ? '' : 's'}. Verify the device before entering credentials.`
     : 'No cameras found. You can still add one manually.';
 
   useEffect(() => {
-    void scanForCameras();
-    return () => { revision.current += 1; };
+    return () => {
+      revision.current += 1;
+      if (scanning.current) void window.fjoscam.cancelDiscovery().catch(() => undefined);
+    };
   }, []);
 
   async function scanForCameras() {
     const owner = ++revision.current;
+    scanning.current = true;
     setSearch({ phase: 'searching' });
     try {
       const report = await window.fjoscam.discoverCameras();
       if (owner === revision.current) setSearch({ phase: 'ready', report });
     } catch (error) {
       if (owner === revision.current) setSearch({ phase: 'error', message: error instanceof Error ? error.message : String(error) });
-    }
+    } finally { if (owner === revision.current) scanning.current = false; }
   }
 
   return (
@@ -42,7 +46,7 @@ export function CameraDiscovery({ existingHosts, onSelect }: {
           <span>{discoveryMessage || 'Search for ONVIF and RTSP cameras on this network.'}</span>
         </div>
         <button type="button" onClick={() => void scanForCameras()} disabled={discoveryBusy}>
-          {discoveryBusy ? 'Searching...' : 'Search again'}
+          {discoveryBusy ? 'Searching...' : search.phase === 'idle' ? 'Search network' : 'Search again'}
         </button>
       </div>
       {search.phase === 'ready' && (

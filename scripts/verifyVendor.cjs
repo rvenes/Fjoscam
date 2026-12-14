@@ -24,6 +24,12 @@ async function verifyVendorBinaries(root = resolve(__dirname, '../vendor/go2rtc'
       !Array.isArray(manifest.binaries) || manifest.binaries.length !== targets.size) {
     throw new Error('Invalid go2rtc manifest.');
   }
+  for (const name of ['stream.html', 'video-stream.js', 'video-rtc.js']) {
+    const asset = join(root, 'player', name);
+    if (!(await lstat(asset)).isFile() || createHash('sha256').update(await readFile(asset)).digest('hex') !== manifest.player?.[name]) {
+      throw new Error('Player integrity check failed.');
+    }
+  }
   const seen = new Set();
   const verified = [];
   const builds = [];

@@ -28,6 +28,8 @@ pnpm-debug.log*
 *.local
 cameras.json
 go2rtc.yaml
+Testcamlokal.md
+Testcamlokal.md.txt
 
 # TypeScript/Vite caches
 *.tsbuildinfo

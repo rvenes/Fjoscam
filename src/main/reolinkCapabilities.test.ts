@@ -7,6 +7,56 @@ const flag = (ver: number, permit = 7) => ({ ver, permit });
 const supported = { ptzType: flag(2), ptzCtrl: flag(2), ptzPreset: flag(1), ledControl: flag(1), floodLight: flag(2), alarmAudio: flag(1) };
 
 describe('Reolink capability parsing', () => {
+  it.each(['RLC-823A', 'Reolink RLC-523WA'])('gates one-shot autofocus by model and permissions on %s', model => {
+    const camera = { ...supported, supportFocus: flag(1, 6), supportZoom: flag(1, 6), disableAutoFocus: flag(1, 4) };
+    expect(normalizeCapabilities(camera, 0, model).autoFocus).toBe(true);
+    expect(normalizeCapabilities(camera, 0, 'TrackMix WiFi').autoFocus).toBe(false);
+    for (const patch of [{ disableAutoFocus: flag(0) }, { disableAutoFocus: flag(1, 2) },
+      { supportZoom: flag(1, 4) }, { supportFocus: flag(1, 4) }]) {
+      expect(normalizeCapabilities({ ...camera, ...patch }, 0, model).autoFocus).toBe(false);
+    }
+  });
+  it.each(['RLC-823A', 'Reolink RLC-523WA'])('requires read and write access for precise focus on %s', model => {
+    const profile = (permit: number) => normalizeCapabilities({ ...supported, supportFocus: flag(1, permit) }, 0, model);
+    expect(profile(6)).toMatchObject({ focus: true, preciseFocus: true, zoomFocus: true });
+    for (const permit of [0, 2, 4]) expect(profile(permit)).toMatchObject({ focus: false, preciseFocus: false });
+    expect(normalizeCapabilities(supported, 0, model).focus).toBe(false);
+  });
+  const trackMix = { ptzType: flag(3, 0), ptzDirection: flag(1, 1), ptzCtrl: flag(2, 7),
+    supportZoom: flag(1, 0), supportDigitalZoom: flag(1, 0), supportFocus: flag(0, 0) };
+  it('identifies the TrackMix WiFi hybrid zoom profile without enabling focus', async () => {
+    const client = new ReolinkClient();
+    vi.spyOn(client, 'getAbility').mockResolvedValue({ abilityChn: [trackMix] });
+    vi.spyOn(client, 'getDeviceInfo').mockResolvedValue({ model: 'Reolink TrackMix WiFi' });
+    vi.spyOn(client, 'getChannelStatus').mockResolvedValue([]);
+    const profile = await client.getProfile({ channel: 0, streamChannel: 1 } as CameraWithSecret, 'synthetic');
+    expect(profile.capabilities).toMatchObject({ hybridZoom: true, zoomFocus: true, zoomRead: true, focus: false,
+      status: { zoomFocus: 'available', focus: 'unsupported' } });
+  });
+  it('does not extend the TrackMix WiFi exception to other models or NVR channels', () => {
+    for (const name of [undefined, 'TrackMix PoE', 'NVR', 'TrackMix WiFi Pro']) {
+      expect(normalizeCapabilities(trackMix, 0, name).zoomFocus).toBe(false);
+    }
+    expect(normalizeCapabilities({ abilityChn: [trackMix, trackMix] }, 1, 'TrackMix WiFi').zoomFocus).toBe(false);
+  });
+  it.each([{ ptzCtrl: flag(2, 4) }, { ptzCtrl: flag(2, 0) }, { ptzDirection: flag(1, 0) },
+    { supportZoom: undefined }, { supportZoom: flag(0, 0) }, { supportDigitalZoom: flag(1, 4) },
+    { supportDigitalZoom: { ver: 1 } }])('keeps unavailable hybrid controls disabled for %j', patch => {
+    expect(normalizeCapabilities({ ...trackMix, ...patch }, 0, 'TrackMix WiFi').zoomFocus).toBe(false);
+  });
+  it('uses the observed TrackMix and RLC per-operation light flags without granting mode or zoom writes', () => {
+    expect(normalizeCapabilities({ floodLight: flag(0, 0), supportFLswitch: flag(1, 6), supportFLBrightness: flag(1, 6),
+      supportDigitalZoom: flag(1, 0), ptzCtrl: flag(2, 7) }, 0))
+      .toMatchObject({ lightRead: true, whiteLed: true, lightBrightness: true, lightMode: false, zoomRead: true, zoomFocus: false });
+  });
+  it('respects specific read-only or malformed flags even when a generic floodlight is writable', () => {
+    expect(normalizeCapabilities({ floodLight: flag(1), supportFLswitch: flag(1, 4), supportFLBrightness: {} }, 0))
+      .toMatchObject({ whiteLed: false, lightBrightness: false, lightRead: true });
+    expect(normalizeCapabilities({ supportFLswitch: flag(1, 6), supportFLBrightness: flag(1, 4) }, 0))
+      .toMatchObject({ whiteLed: true, lightBrightness: false });
+    expect(normalizeCapabilities({ floodLight: flag(1) }, 0))
+      .toMatchObject({ whiteLed: true, lightBrightness: true, lightMode: true });
+  });
   it('uses the configured control channel, not a root flag or the first NVR channel', () => {
     const result = normalizeCapabilities({ ...supported, abilityChn: [{ ...supported }, { ptzType: flag(3), ptzCtrl: flag(0), ptzPreset: flag(0), floodLight: flag(0) }] }, 1);
     expect(result).toMatchObject({ ptz: true, zoomFocus: false, focus: false, presets: false, whiteLed: false, siren: false });

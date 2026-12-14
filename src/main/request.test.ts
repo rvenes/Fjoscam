@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { createServer, type Server, type RequestListener } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
-import { openPanasonicStream } from './panasonicClient.js';
+import { openPanasonicStream, PanasonicClient } from './panasonicClient.js';
 import { requestBinary, requestJson } from './request.js';
 import { CameraHttpError } from './cameraErrors.js';
 import { ReolinkClient } from './reolinkClient.js';
@@ -24,6 +24,18 @@ afterEach(async () => {
 });
 
 describe('bounded camera transport', () => {
+  it('ends a Panasonic command despite a continuous trickle of response bytes', async () => {
+    let closed!: () => void;
+    const ended = new Promise<void>(resolve => { closed = resolve; });
+    const url = await serve((_req, res) => {
+      res.writeHead(200).write('ok');
+      const timer = setInterval(() => res.write('x'), 100);
+      res.once('close', () => { clearInterval(timer); closed(); });
+    });
+    const camera = { host: url.hostname, protocol: 'http', httpPort: Number(url.port), username: 'test', password: 'test' } as CameraWithSecret;
+    await expect(new PanasonicClient().sendPtz(camera, { kind: 'move', direction: 'Left', speed: 1 })).rejects.toThrow('timed out');
+    await ended;
+  }, 12000);
   it.each(['headers', 'body', 'redirect'])('aborts an in-flight binary request during %s and closes its socket', async (phase) => {
     let started!: () => void; const ready = new Promise<void>((resolve) => { started = resolve; });
     let ended!: () => void; const closed = new Promise<void>((resolve) => { ended = resolve; });

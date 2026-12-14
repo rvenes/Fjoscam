@@ -15,16 +15,30 @@ const DISCOVERY_NS = 'http://schemas.xmlsoap.org/ws/2005/04/discovery';
 const ADDRESSING_NS = 'http://schemas.xmlsoap.org/ws/2004/08/addressing';
 
 let pendingDiscovery: Promise<CameraDiscoveryReport> | undefined;
+let currentSearch: AbortController | undefined;
+
+// Fjoscam has one settings view. Let in-flight TCP checks finish within their
+// existing 420 ms limit and stop scheduling hosts as soon as the view closes.
+export function cancelDiscovery(): void {
+  currentSearch?.abort();
+  currentSearch = undefined;
+  pendingDiscovery = undefined;
+}
+
 export function discoverCameras(): Promise<CameraDiscoveryReport> {
   if (pendingDiscovery) return pendingDiscovery;
   const plan = discoveryScanPlan(networkInterfaces());
-  pendingDiscovery = Promise.all([wsDiscovery(), subnetScan(plan.hosts)])
+  const search = new AbortController();
+  currentSearch = search;
+  pendingDiscovery = Promise.all([wsDiscovery(search.signal), subnetScan(plan.hosts, search.signal)])
     .then(([multicast, scanned]) => ({ cameras: dedupeResults([...multicast, ...scanned]), networks: plan.networks }))
-    .finally(() => { pendingDiscovery = undefined; });
+    .finally(() => {
+      if (currentSearch === search) { currentSearch = undefined; pendingDiscovery = undefined; }
+    });
   return pendingDiscovery;
 }
 
-export async function wsDiscovery(): Promise<CameraDiscoveryResult[]> {
+export async function wsDiscovery(signal?: AbortSignal): Promise<CameraDiscoveryResult[]> {
   const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
   const responses: Buffer[] = [];
   const probeId = `uuid:${randomUUID()}`;
@@ -37,12 +51,15 @@ export async function wsDiscovery(): Promise<CameraDiscoveryResult[]> {
     const finish = () => {
       if (finished) return;
       finished = true;
+      signal?.removeEventListener('abort', finish);
       timers.forEach(clearTimeout);
       // Keep the error listener until close; queued socket errors are harmless.
       try { socket.close(); } catch { /* Bind may have failed before opening. */ }
       resolve(responses.flatMap((buffer) => parseProbeMatches(buffer.toString('utf8'), probeId)));
     };
 
+    signal?.addEventListener('abort', finish, { once: true });
+    if (signal?.aborted) return finish();
     socket.on('message', (message) => {
       if (finished || responses.length >= 512 || totalBytes + message.length > 4 * 1024 * 1024) return;
       totalBytes += message.length;
@@ -110,13 +127,13 @@ function parseProbeMatch(block: Parameters<typeof child>[0]): CameraDiscoveryRes
     }));
 }
 
-async function subnetScan(hosts: string[]): Promise<CameraDiscoveryResult[]> {
+async function subnetScan(hosts: string[], signal: AbortSignal): Promise<CameraDiscoveryResult[]> {
   const results: CameraDiscoveryResult[] = [];
   const concurrency = 48;
   let index = 0;
 
   async function worker(): Promise<void> {
-    while (index < hosts.length) {
+    while (!signal.aborted && index < hosts.length) {
       const host = hosts[index];
       index += 1;
       const openPorts = await probeHost(host);

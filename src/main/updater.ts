@@ -1,8 +1,10 @@
+import { verifyInstaller } from './verifyInstaller.js';
 import { BrowserWindow, app } from 'electron';
 import { autoUpdater, type ProgressInfo } from 'electron-updater';
 import type { UpdateStatus } from '../shared/types.js';
 
 export class AppUpdater {
+  private installer?: string;
   private lastAvailableVersion: string | undefined;
   private downloadedVersion: string | undefined;
   private installation: Promise<void> | undefined;
@@ -26,6 +28,7 @@ export class AppUpdater {
     autoUpdater.on('update-not-available', () => this.broadcast({ state: 'not-available', currentVersion: app.getVersion() }));
     autoUpdater.on('download-progress', (progress) => this.broadcast(downloadStatus(progress, this.lastAvailableVersion)));
     autoUpdater.on('update-downloaded', (info) => {
+      this.installer = info.downloadedFile;
       this.downloadedVersion = info.version;
       this.lastAvailableVersion = info.version;
       this.broadcast({ state: 'downloaded', currentVersion: app.getVersion(), version: info.version });
@@ -50,6 +53,7 @@ export class AppUpdater {
     if (!app.isPackaged) {
       return { state: 'error', currentVersion: app.getVersion(), message: 'Auto-update can only be tested from a packaged app.' };
     }
+    if (this.installation) return this.reportError();
     this.downloadedVersion = undefined;
     try { void autoUpdater.downloadUpdate().catch(() => this.reportError()); }
     catch { return this.reportError(); }
@@ -63,7 +67,12 @@ export class AppUpdater {
     const operation = Promise.resolve().then(async () => {
       this.broadcast({ state: 'installing', currentVersion: app.getVersion(), version });
       try {
-        await this.withInstallation(() => autoUpdater.quitAndInstall(false, true));
+        const installer = this.installer;
+        await verifyInstaller(installer);
+        await this.withInstallation(() => {
+          if (version !== this.downloadedVersion || this.installer !== installer) throw new Error('Update changed.');
+          autoUpdater.quitAndInstall(false, true);
+        });
       } catch {
         this.installation = undefined;
         this.reportError();

@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '13 5 * * 1'
 
 permissions:
   contents: read
@@ -25,5 +27,7 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - run: npm ci
+      - run: npm audit --omit=dev
+      - run: npm audit --audit-level=high
       - run: npm test
       - run: npm run build

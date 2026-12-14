@@ -41,7 +41,7 @@ export function probePlayer(audio: Audio): PlaybackSample {
       });
     }
   }
-  return { source: 'player', ready: !!video, frames: monitor.frames,
+  return { source: 'player', width: video?.videoWidth, height: video?.videoHeight, ready: !!video, frames: monitor.frames,
     frameAgeMs: monitor.last === null ? null : Math.max(0, performance.now() - monitor.last),
     ended: video?.ended ?? false, mediaError: !!video?.error };
 }
@@ -59,6 +59,8 @@ export async function readPlayerHealth(contents: WebContents, pageUrl: string): 
     const result = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
     // Allowlist the result; do not forward strings or objects from the player.
     return { source: 'player', ready: result?.ready === true,
+      ...(typeof result.width === 'number' && typeof result.height === 'number' && Number.isSafeInteger(result.width) &&
+        Number.isSafeInteger(result.height) && result.width > 0 && result.height > 0 ? { width: result.width, height: result.height } : {}),
       frames: typeof result.frames === 'number' && Number.isSafeInteger(result.frames) && result.frames >= 0 ? result.frames : 0,
       frameAgeMs: typeof result?.frameAgeMs === 'number' && Number.isFinite(result.frameAgeMs) && result.frameAgeMs >= 0 ? result.frameAgeMs : null,
       ended: result?.ended === true, mediaError: result?.mediaError === true };

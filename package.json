@@ -1,6 +1,6 @@
 {
   "name": "fjoscam",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "Low-latency Reolink LAN viewer for lambing season monitoring.",
   "main": "dist-electron/main/main.js",
   "scripts": {
@@ -8,11 +8,11 @@
     "dev:renderer": "vite --host 127.0.0.1",
     "dev:electron": "wait-on tcp:5173 && tsc -p tsconfig.electron.json && electron .",
     "verify:vendor": "node scripts/verifyVendor.cjs",
-    "build": "npm run verify:vendor && tsc -p tsconfig.json && tsc -p tsconfig.electron.json && vite build",
+    "build": "npm run verify:vendor && tsc -p tsconfig.json && node scripts/compileElectron.cjs && vite build",
     "test": "vitest run",
     "test:watch": "vitest",
     "package": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder"
+    "dist": "npm run build && electron-builder --config.forceCodeSigning=true"
   },
   "keywords": [],
   "author": "",
@@ -26,7 +26,7 @@
   "build": {
     "appId": "no.fjoscam.viewer",
     "productName": "Fjoscam",
-    "afterPack": "scripts/packageVendor.cjs",
+    "afterPack": "scripts/afterPack.cjs",
     "afterSign": "scripts/verifyMacSignature.cjs",
     "files": [
       "dist-renderer/**",
@@ -46,7 +46,11 @@
       "identity": "Apple Development: rune@venes.org (X788384FY7)"
     },
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "verifyUpdateCodeSignature": true,
+      "signExts": [
+        "!go2rtc.exe"
+      ]
     },
     "publish": [
       {
@@ -57,11 +61,11 @@
   },
   "dependencies": {
     "@xmldom/xmldom": "0.9.12",
-    "electron-updater": "6.8.9",
+    "electron-updater": "6.8.11",
     "lucide-react": "^1.9.0",
     "react": "^19.2.5",
     "react-dom": "^19.2.5",
-    "ws": "8.21.3"
+    "ws": "8.23.2"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^6.9.1",
@@ -72,13 +76,16 @@
     "@types/react-dom": "^19.2.3",
     "@types/ws": "8.18.1",
     "@vitejs/plugin-react": "^6.0.1",
-    "concurrently": "9.2.4",
-    "electron": "43.7.3",
-    "electron-builder": "26.15.3",
-    "jsdom": "29.1.1",
+    "concurrently": "10.1.0",
+    "electron": "43.9.2",
+    "electron-builder": "26.18.0",
+    "jsdom": "31.2.0",
     "typescript": "^6.0.3",
-    "vite": "8.0.16",
-    "vitest": "4.1.11",
-    "wait-on": "9.1.0"
+    "vite": "8.4.2",
+    "vitest": "4.1.12",
+    "wait-on": "9.5.1"
+  },
+  "overrides": {
+    "tar": "8.1.7"
   }
 }

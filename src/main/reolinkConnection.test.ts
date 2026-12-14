@@ -10,6 +10,73 @@ const camera: CameraWithSecret = { id: 'test', name: 'Test', host: '192.0.2.1', 
   streamChannel: 0, lowLatency: false };
 
 describe('connection-test IPC result', () => {
+  it('only sends explicitly selected spotlight fields', async () => {
+    vi.mocked(requestJson).mockReset().mockResolvedValueOnce([{ code: 0, value: { Token: { name: 'fixture' } } }])
+      .mockResolvedValue([{ code: 0, value: { rspCode: 200 } }]);
+    const client = new ReolinkClient();
+    for (const options of [{ enabled: true }, { enabled: false }, { mode: 1 }, { brightness: 20 }, { enabled: true, brightness: 25 }]) {
+      await client.setWhiteLed(camera, options);
+    }
+    expect(vi.mocked(requestJson).mock.calls.slice(1).map(([, body]) => body)).toEqual(
+      [{ state: 1 }, { state: 0 }, { mode: 1 }, { bright: 20 }, { state: 1, bright: 25 }].map(fields =>
+        [{ cmd: 'SetWhiteLed', action: 0, param: { WhiteLed: { channel: 0, ...fields } } }]));
+  });
+  it('does not repeat login on another port after a lost response', async () => {
+    vi.mocked(requestJson).mockReset().mockRejectedValue(new Error('Camera request timed out.'));
+    await expect(new ReolinkClient().getToken(camera)).rejects.toThrow('timed out');
+    expect(requestJson).toHaveBeenCalledOnce();
+    expect(vi.mocked(requestJson).mock.calls[0][2]).toBe(0);
+  });
+
+  it('requires a fresh reply with an unexpired cached token', async () => {
+    const client = new ReolinkClient();
+    vi.mocked(requestJson).mockResolvedValueOnce([{ code: 0, value: { Token: { name: 'cached' } } }]);
+    await client.getToken(camera);
+    vi.mocked(requestJson).mockRejectedValue(new Error('Camera request timed out.'));
+    await expect(client.testConnection(camera)).resolves.toMatchObject({ ok: false });
+  });
+
+  it('reads legacy spotlight status when requesting supported modes was rejected', async () => {
+    vi.mocked(requestJson).mockReset().mockResolvedValueOnce([{ code: 0, value: { Token: { name: 'fixture' } } }])
+      .mockResolvedValueOnce([{ code: 1, error: { rspCode: -3 } }])
+      .mockResolvedValueOnce([{ code: 0, value: { WhiteLed: { state: 1 } } }]);
+    await expect(new ReolinkClient().getWhiteLed(camera)).resolves.toMatchObject({ enabled: true, supportsModes: false });
+    expect(vi.mocked(requestJson).mock.calls.slice(1).map(([, body]) => body)).toMatchObject([
+      [{ cmd: 'GetWhiteLed', action: 1 }], [{ cmd: 'GetWhiteLed', action: 0 }],
+    ]);
+  });
+
+  it('uses the video channel for encoding data and the control channel for presets', async () => {
+    const client = new ReolinkClient();
+    const channel = { ...camera, channel: 0, streamChannel: 1 };
+    vi.mocked(requestJson).mockClear().mockResolvedValue([{ code: 0, value: {} }]);
+    await client.getStreamInfo(channel, 'fixture');
+    await client.getPresets(channel, 'fixture');
+    expect(vi.mocked(requestJson).mock.calls.map(([, body]) => body)).toMatchObject([
+      [{ cmd: 'GetEnc', param: { channel: 1 } }], [{ cmd: 'GetPtzPreset', param: { channel: 0 } }],
+    ]);
+  });
+
+  it('returns to the configured port when the temporary endpoint fails', async () => {
+    const client = new ReolinkClient();
+    const refused = Object.assign(new Error('Connection refused'), { code: 'ECONNREFUSED' });
+    vi.mocked(requestJson).mockReset().mockRejectedValueOnce(refused)
+      .mockResolvedValueOnce([{ code: 0, value: { Token: { name: 'fallback' } } }])
+      .mockRejectedValueOnce(refused).mockResolvedValue([{ code: 0, value: { DevInfo: { model: 'ok' } } }]);
+    expect(await client.getCameraName(camera)).toBe('ok');
+    expect(await client.getCameraName(camera)).toBe('ok');
+    expect(vi.mocked(requestJson).mock.calls.map(([url]) => url.port)).toEqual(['8443', '', '', '8443', '8443']);
+  });
+
+  it('neither follows a redirect nor replays an uncertain write on a different port', async () => {
+    const client = new ReolinkClient();
+    vi.mocked(requestJson).mockReset().mockResolvedValueOnce([{ code: 0, value: { Token: { name: 'fresh' } } }])
+      .mockRejectedValueOnce(new Error('Camera request timed out.')).mockResolvedValue([{ code: 0 }]);
+    await expect(client.playSiren({ ...camera, protocol: 'http' })).rejects.toThrow('outcome unknown');
+    const calls = vi.mocked(requestJson).mock.calls.filter(([url]) => url.searchParams.get('cmd') === 'AudioAlarmPlay');
+    expect(calls).toHaveLength(1);
+    expect(calls[0][2]).toBe(0);
+  });
   it.each([
     { name: ' Camera name ', model: 'Model', expected: 'Camera name' },
     { name: '', model: ' Model name ', expected: 'Model name' },
@@ -54,7 +121,7 @@ describe('connection-test IPC result', () => {
     vi.spyOn(client, 'getStreamInfo').mockResolvedValue({});
     vi.spyOn(client, 'getProfile').mockRejectedValue(new Error('Unsupported'));
     const result = await client.testConnection({ password: 'synthetic-password' } as CameraWithSecret);
-    expect(result.ok).toBe(true);
+    expect(result.ok).toBe(false);
     expect(result).not.toHaveProperty('streamUrl');
     expect(JSON.stringify(result)).not.toContain('synthetic-password');
     expect(JSON.stringify(result)).not.toContain('synthetic-token');

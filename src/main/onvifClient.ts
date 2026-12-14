@@ -35,9 +35,10 @@ export class OnvifClient {
     }
   }
 
-  async sendPtz(camera: CameraWithSecret, command: PtzCommand, current: () => boolean = () => true): Promise<void> {
+  async sendPtz(camera: CameraWithSecret, command: PtzCommand, current: () => boolean = () => true): Promise<void | 'moveConfirmed'> {
     this.assertAllowed(camera);
-    if (!['stop', 'preset', 'move', 'zoom', 'zoomLevel'].includes(command.kind)) throw new Error('ONVIF does not support this PTZ command.');
+    if (command.kind === 'preset') throw new Error('No verified ONVIF preset mapping.');
+    if (!['stop', 'move', 'zoom', 'zoomLevel'].includes(command.kind)) throw new Error('ONVIF does not support this PTZ command.');
     const revision = this.revisions.get(camera.id) ?? 0;
     const active = () => current() && revision === (this.revisions.get(camera.id) ?? 0);
     if (!active()) return;
@@ -67,16 +68,6 @@ export class OnvifClient {
 
     this.movementProfiles.set(camera.id, target);
 
-    if (command.kind === 'preset') {
-      await this.soap(camera, target.url, ONVIF.ptz, 'GotoPreset', `
-        <tptz:GotoPreset>
-          <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
-          <tptz:PresetToken>${escapeXml(String(command.presetId))}</tptz:PresetToken>
-        </tptz:GotoPreset>
-      `);
-      return;
-    }
-
     if (command.kind === 'zoomLevel') {
       await this.moveZoomFor(target, camera, -1, 2600, active);
       const zoomInMs = zoomLevelDuration(command.level);
@@ -100,6 +91,7 @@ export class OnvifClient {
     const renew = async () => { await this.soap(camera, target.url, ONVIF.ptz, 'ContinuousMove', body); };
     await renew();
     if (active()) this.renewal.start(camera.id, active, renew);
+    if (command.kind === 'move') return 'moveConfirmed';
   }
 
   private async getTarget(camera: CameraWithSecret, revision: number): Promise<PtzTarget> {

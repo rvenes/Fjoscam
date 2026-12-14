@@ -6,7 +6,7 @@ import { createWebSocketStream, WebSocket, WebSocketServer } from 'ws';
 import type { CertificateTrust } from '../shared/types.js';
 import { isRtspsTrust, rtspsEndpoint } from '../shared/validation.js';
 
-type Route = { token: string; key: string; endpoint: string; trust?: CertificateTrust; connections: Set<() => void> };
+type Route = { certificateRejected?: boolean; token: string; key: string; endpoint: string; trust?: CertificateTrust; connections: Set<() => void> };
 
 // Resolves only after checking the actual socket; no RTSP byte can be written
 // during a permissive handshake. Abort also tears down an established socket.
@@ -68,6 +68,8 @@ export class RtspsRelay {
     return `ws://127.0.0.1:${this.port}/${route!.token}`;
   }
 
+  certificateRejected(id: string): boolean { return this.routes.get(id)?.certificateRejected === true; }
+
   revoke(id: string): void {
     const route = this.routes.get(id);
     if (!route) return;
@@ -101,7 +103,7 @@ export class RtspsRelay {
       server.on('error', () => reject(new Error('Could not start the local RTSPS relay.')));
       server.on('upgrade', (req, socket, head) => {
         const route = this.tokens.get((req.url || '').slice(1));
-        if (this.closed || !route || req.method !== 'GET' || req.headers.origin !== undefined ||
+        if (this.closed || !route || route.certificateRejected || req.method !== 'GET' || req.headers.origin !== undefined ||
             req.headers.host !== `127.0.0.1:${this.port}` || this.active >= 32 || route.connections.size >= 4) {
           socket.destroy(); return;
         }
@@ -138,6 +140,9 @@ export class RtspsRelay {
       if (closed) { socket.destroy(); return; }
       socket.on('error', close); socket.on('close', close);
       stream.pipe(socket).pipe(stream);
-    }, close);
+    }, (error: unknown) => {
+      if (!closed && error instanceof Error && error.message.startsWith('RTSPS certificate')) route.certificateRejected = true;
+      close();
+    });
   }
 }

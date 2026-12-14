@@ -1,3 +1,5 @@
+import { isCameraLoginRejection, ReolinkApiError } from './cameraErrors.js';
+import { isTlsError } from './reolinkPolicy.js';
 import { app, BrowserWindow, Menu, dialog, ipcMain, powerMonitor, session, shell } from 'electron';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
@@ -8,7 +10,7 @@ import { ReolinkClient } from './reolinkClient.js';
 import { SnapshotServer } from './snapshotServer.js';
 import { Go2RtcBridge } from './go2rtcBridge.js';
 import { AppUpdater } from './updater.js';
-import { discoverCameras } from './discovery.js';
+import { cancelDiscovery, discoverCameras } from './discovery.js';
 import { PanasonicClient } from './panasonicClient.js';
 import { PtzController } from './ptzController.js';
 import { installPlaybackAccess } from './playbackAccess.js';
@@ -16,27 +18,45 @@ import { isPlayerUrl, readPlayerHealth, setPlayerAudio } from './playerHealth.js
 import { inspectCameraCertificate, inspectStreamCertificate } from './cameraTls.js';
 import { validateIpcArguments } from './ipcValidation.js';
 import { normalizeHost } from '../shared/validation.js';
-import { isReolinkCamera } from '../shared/cameraControls.js';
+import { cameraControls, allowsPtz, allowsWhiteLed, isReolinkCamera } from '../shared/cameraControls.js';
 import { diagnosticReport } from './diagnosticReport.js';
-import type { CameraInput, CameraWithSecret, HttpsTarget, PtzCommand } from '../shared/types.js';
+import type { Arguments, Channel, Result } from '../shared/ipc.js';
+import type { AppState, PlaybackSample, CameraProfile, ZoomFocusState, CameraInput, CameraWithSecret, HttpsTarget, PtzCommand, PtzResult } from '../shared/types.js';
 
-const isDev = process.env.VITE_DEV_SERVER_URL || !app.isPackaged;
+const isDev = !app.isPackaged;
 const store = new CameraStore();
 const reolink = new ReolinkClient();
 const snapshots = new SnapshotServer(store, reolink);
 const go2rtc = new Go2RtcBridge(store);
 const updater = new AppUpdater(withUpdateInstallation);
 const panasonic = new PanasonicClient();
-const cameraCache = new Map<string, CameraWithSecret>();
+const profiles = new Map<string, { profile: CameraProfile; expires: number }>();
+const health = { profilesReceived: 0, profilesFailed: 0, videoChecks: 0, freshVideoChecks: 0 };
+let previewActive = false;
+let nextPreview = 0;
 const cameraReads = new Map<string, Promise<unknown>>();
 const cameraWrites = new Map<string, Promise<void>>();
+const focusRepeats = new Map<string, string>();
 let cameraCacheRevision = 0;
 const ptz = new PtzController(async (id, command, current) => {
   const camera = await getCachedCamera(id);
   if (!current() || camera.kind === 'generic') return;
-  if (command.kind === 'zoomPosition' && camera.kind === 'panasonic') return;
+  if (camera.kind === 'panasonic' && ['zoomPosition', 'focusPosition', 'autoFocus'].includes(command.kind)) return;
   if (camera.kind === 'panasonic') await panasonic.sendPtz(camera, command);
-  else await reolink.sendPtz(camera, command, current);
+  else {
+    if (command.kind !== 'stop') {
+      const controls = await controlsFor(camera);
+      if (!current()) return;
+      if (!allowsPtz(command, controls)) throw new Error('PTZ command unavailable for this camera or account.');
+      if (command.kind === 'zoomPosition' && controls.hybridZoom) {
+        return reolink.sendPtz(camera, command, current, { zoomKind: 'hybrid' });
+      }
+      if (command.kind === 'focusPosition' && command.repeatId) {
+        return reolink.sendPtz(camera, command, current, { focusHeld: () => focusRepeats.get(id) === command.repeatId });
+      }
+    }
+    return reolink.sendPtz(camera, command, current);
+  }
 });
 const allowedExternalHosts = new Set(['github.com', 'www.github.com', 'paypal.com', 'www.paypal.com', 'venes.org', 'www.venes.org']);
 let isShuttingDown = false;
@@ -46,6 +66,8 @@ let startupFailed = false;
 let isPreparingUpdate = false;
 let systemSuspended = false;
 let powerRevision = 0;
+const storeOperations = new Set<Promise<unknown>>();
+const mutations = new Set(['camera:save', 'camera:remove', 'camera:reorder', 'camera:set-active', 'camera:set-stream-channel', 'camera:set-stream-quality']);
 const cameraOperations = new Set<Promise<unknown>>();
 let cameraEditMode = false;
 const isPrimaryInstance = app.requestSingleInstanceLock();
@@ -80,8 +102,7 @@ async function createWindow(): Promise<void> {
   });
 
   window.webContents.on('console-message', (event) => {
-    const details = event as unknown as { level?: string | number; message?: string };
-    void logToFile('renderer.log', `[${details.level ?? 'info'}] ${details.message ?? ''}`);
+    if (event.level === 'error') void logToFile('renderer.log', 'Renderer reported an error.');
   });
 
   window.webContents.setWindowOpenHandler(({ url }) => {
@@ -93,11 +114,16 @@ async function createWindow(): Promise<void> {
   window.on('leave-full-screen', () => window.webContents.send('app:fullscreen-changed', false));
   window.on('close', () => { void ptz.stopAll(); });
   window.on('closed', () => {
+    cancelDiscovery();
     snapshots.releaseAll();
     void go2rtc.releaseAll().catch(() => logToFile('go2rtc-bridge.log', 'Could not release closed viewer streams.'));
   });
+  window.webContents.on('did-start-navigation', ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) snapshots.releaseAll();
+  });
   window.webContents.on('render-process-gone', () => {
     void ptz.stopAll();
+    cancelDiscovery();
     snapshots.releaseAll();
     void go2rtc.releaseAll().catch(() => logToFile('go2rtc-bridge.log', 'Could not release crashed viewer streams.'));
   });
@@ -109,6 +135,8 @@ async function createWindow(): Promise<void> {
 
 app.whenReady().then(async () => {
   if (!isPrimaryInstance) return;
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
   await snapshots.start();
   installPlaybackAccess(session.defaultSession, go2rtc, snapshots,
     (id) => BrowserWindow.getAllWindows().some((window) => window.webContents.id === id), () => isShuttingDown || isPreparingUpdate);
@@ -119,6 +147,7 @@ app.whenReady().then(async () => {
   powerMonitor.on('suspend', () => {
     if (isShuttingDown || isPreparingUpdate) return;
     systemSuspended = true;
+    snapshots.releaseAll();
     powerRevision += 1;
     void ptz.stopAll();
     for (const window of BrowserWindow.getAllWindows()) window.webContents.send('app:power-state', 'suspend');
@@ -243,10 +272,24 @@ function shutdown(): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
   isShuttingDown = true;
   shutdownPromise = (async () => {
-    await ptz.shutdown();
+    cancelDiscovery();
+    const stopping = ptz.shutdown();
+    await drainOperations(stopping);
     await Promise.allSettled([go2rtc.stop(), snapshots.stop(), reolink.logoutAll()]);
   })();
   return shutdownPromise;
+}
+
+async function drainOperations(stopping: Promise<void>) {
+  // Accepted edits can still be awaiting their pre-save Stop. Do not abandon them.
+  await Promise.allSettled([...storeOperations]);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled([stopping, ...cameraOperations]),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, 15_000); }),
+    ]);
+  } finally { clearTimeout(timer); }
 }
 
 async function withUpdateInstallation(launch: () => void): Promise<void> {
@@ -255,9 +298,10 @@ async function withUpdateInstallation(launch: () => void): Promise<void> {
   try {
     // Stop now to invalidate queued movement, then let already accepted camera
     // and store operations finish before releasing the resources they may open.
+    await drainOperations(ptz.stopAll());
+    if (cameraOperations.size) throw new Error('Camera operations are still in progress.');
     await ptz.stopAll();
-    await Promise.allSettled([...cameraOperations]);
-    await ptz.stopAll();
+    cancelDiscovery();
     snapshots.releaseAll();
     await go2rtc.releaseAll(); // A child that refuses to exit blocks installation.
     await reolink.logoutAll();
@@ -266,7 +310,7 @@ async function withUpdateInstallation(launch: () => void): Promise<void> {
   } finally { isPreparingUpdate = false; }
 }
 
-function handleIpc(channel: string, listener: Parameters<typeof ipcMain.handle>[1]): void {
+function handleIpc<K extends Channel>(channel: K, listener: (event: Electron.IpcMainInvokeEvent, ...args: Arguments<K>) => Result<K> | Promise<Result<K>>): void {
   ipcMain.handle(channel, (event, ...args) => {
     const expected = isDev ? 'http://127.0.0.1:5173/' : pathToFileURL(join(__dirname, '../../dist-renderer/index.html')).href;
     const frame = event.senderFrame;
@@ -278,11 +322,12 @@ function handleIpc(channel: string, listener: Parameters<typeof ipcMain.handle>[
     if (isPreparingUpdate && channel !== 'app:quit-and-install-update') throw new Error('An update is being prepared. Try again when it finishes.');
     if (systemSuspended && (channel === 'camera:set-zoom-position' ||
         (channel === 'camera:ptz' && (args[1] as PtzCommand).kind !== 'stop'))) throw new Error('Camera movement is paused while the computer resumes.');
-    const result = listener(event, ...args);
-    if ((channel.startsWith('camera:') || channel === 'app:get-state') && result && typeof result.then === 'function') {
+    const result = listener(event, ...args as Arguments<K>);
+    if ((channel.startsWith('camera:') || channel === 'app:get-state') && result instanceof Promise) {
       const operation = Promise.resolve(result);
       cameraOperations.add(operation);
-      const complete = () => { cameraOperations.delete(operation); };
+      if (mutations.has(channel)) storeOperations.add(operation);
+      const complete = () => { cameraOperations.delete(operation); storeOperations.delete(operation); };
       void operation.then(complete, complete);
       return operation;
     }
@@ -301,7 +346,7 @@ function registerIpc(): void {
     const state = await store.getState();
     const report = diagnosticReport(state, { version: app.getVersion(), platform: process.platform, arch: process.arch,
       electron: process.versions.electron, node: process.versions.node, uptimeSeconds: Math.floor(process.uptime()),
-      mainMemoryBytes: process.memoryUsage().rss });
+      mainMemoryBytes: process.memoryUsage().rss }, health);
     try { await writeFile(result.filePath, JSON.stringify(report, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 }); }
     catch { throw new Error('Could not save the diagnostic report. Try another folder.'); }
     return true;
@@ -322,8 +367,7 @@ function registerIpc(): void {
         const state = await store.saveCamera(input, id);
         if (id) snapshots.invalidateCamera(id);
         if (id) reolink.updateCameraConfiguration(id, state.cameras.find((camera) => camera.id === id));
-        if (id) await go2rtc.invalidateCamera(id);
-        return state;
+        return id ? await afterCommit(id, state) : state;
       }
       finally { invalidateCameraCache(); }
     };
@@ -336,8 +380,7 @@ function registerIpc(): void {
         const state = await store.removeCamera(id);
         snapshots.invalidateCamera(id);
         reolink.updateCameraConfiguration(id);
-        await go2rtc.invalidateCamera(id);
-        return state;
+        return await afterCommit(id, state);
       }
       finally { invalidateCameraCache(); }
     });
@@ -346,17 +389,19 @@ function registerIpc(): void {
   handleIpc('camera:set-active', async (_event, id: string) => {
     await ptz.stopAll();
     const state = await store.setActiveCamera(id);
+    invalidateCameraCache();
     void reolink.logoutExcept(id);
     return state;
   });
   handleIpc('camera:set-stream-channel', async (_event, id: string, channel: number) => {
-    try { const state = await store.setStreamChannel(id, channel); snapshots.invalidateCamera(id); await go2rtc.invalidateCamera(id); return state; }
+    try { const state = await store.setStreamChannel(id, channel); snapshots.invalidateCamera(id); return await afterCommit(id, state); }
     finally { invalidateCameraCache(); }
   });
   handleIpc('camera:set-stream-quality', async (_event, id: string, lowLatency: boolean) => {
-    try { const state = await store.setStreamQuality(id, lowLatency); snapshots.invalidateCamera(id); await go2rtc.invalidateCamera(id); return state; }
+    try { const state = await store.setStreamQuality(id, lowLatency); snapshots.invalidateCamera(id); return await afterCommit(id, state); }
     finally { invalidateCameraCache(); }
   });
+  handleIpc('camera:cancel-discovery', () => cancelDiscovery());
   handleIpc('camera:discover', () => discoverCameras());
   handleIpc('camera:inspect-certificate', (_event, target: HttpsTarget) => inspectCameraCertificate(target));
   handleIpc('camera:inspect-stream-certificate', async (_event, streamUrl: string, id?: string) => {
@@ -372,21 +417,31 @@ function registerIpc(): void {
     const camera = await getCachedCamera(id);
     if (camera.kind === 'generic') return { ok: false, scope: 'unverified', message: 'No camera API for generic streams. Check the video status instead.' };
     if (camera.kind === 'panasonic') return snapshots.testPanasonic(camera);
-    return reolink.testConnection(camera);
+    const revision = cameraCacheRevision;
+    const result = await reolink.testConnection(camera);
+    if (revision !== cameraCacheRevision) throw new Error('Camera settings changed.');
+    if (result.ok && result.profile) {
+      health.profilesReceived++;
+      profiles.set(id, { profile: result.profile, expires: Date.now() + 60_000 });
+    } else {
+      health.profilesFailed++;
+      profiles.delete(id);
+    }
+    return result;
   });
 
   handleIpc('camera:get-presets', async (_event, id: string) => {
     const camera = await getCachedCamera(id);
     if (camera.kind === 'generic') return [];
     if (camera.kind === 'panasonic') return panasonic.getPresets();
-    return reolink.getPresets(camera).catch(() => []);
+    return reolink.getPresets(camera).catch(cameraReadFailure);
   });
 
   handleIpc('camera:get-stream-info', async (_event, id: string) => {
     return shareCameraRead(id, 'stream-info', async () => {
       const camera = await getCachedCamera(id);
       if (!isReolinkCamera(camera)) return {};
-      return reolink.getStreamInfo(camera).catch(() => ({}));
+      return reolink.getStreamInfo(camera).catch(cameraReadFailure);
     });
   });
 
@@ -394,47 +449,70 @@ function registerIpc(): void {
     return shareCameraRead(id, 'profile', async () => {
       const camera = await getCachedCamera(id);
       if (!isReolinkCamera(camera)) return undefined;
-      return reolink.getProfile(camera).catch(() => undefined);
+      return readProfile(camera);
     });
   });
 
   handleIpc('camera:get-ir-lights', async (_event, id: string) => {
     const camera = await getCachedCamera(id);
     if (!isReolinkCamera(camera)) return undefined;
-    return reolink.getIrLights(camera).catch(() => undefined);
+    return reolink.getIrLights(camera).catch(cameraReadFailure);
   });
 
   handleIpc('camera:set-ir-lights', async (_event, id: string, mode: 'auto' | 'on' | 'off') => {
-    await serializeCameraWrite(id, 'ir', (camera) => reolink.setIrLights(camera, mode));
+    await serializeCameraWrite(id, 'ir', controls => controls.ir, camera => reolink.setIrLights(camera, mode));
   });
 
   handleIpc('camera:get-white-led', async (_event, id: string) => {
     const camera = await getCachedCamera(id);
     if (!isReolinkCamera(camera)) return undefined;
-    return reolink.getWhiteLed(camera).catch(() => undefined);
+    return reolink.getWhiteLed(camera).catch(cameraReadFailure);
   });
 
   handleIpc('camera:set-white-led', async (_event, id: string, options: { mode?: number; enabled?: boolean; brightness?: number }) => {
-    await serializeCameraWrite(id, 'white-led', (camera) => reolink.setWhiteLed(camera, options));
+    await serializeCameraWrite(id, 'white-led', controls => allowsWhiteLed(options, controls), camera => reolink.setWhiteLed(camera, options));
   });
 
   handleIpc('camera:get-siren-config', async (_event, id: string) => {
     const camera = await getCachedCamera(id);
     if (!isReolinkCamera(camera)) return undefined;
-    return reolink.getSirenConfig(camera).catch(() => undefined);
+    return reolink.getSirenConfig(camera).catch(cameraReadFailure);
   });
 
   handleIpc('camera:play-siren', async (_event, id: string) => {
     const camera = await getCachedCamera(id);
     if (!isReolinkCamera(camera)) throw new Error('This camera does not support Reolink siren controls.');
+    if (!(await controlsFor(camera)).siren) throw new Error('Siren unavailable.');
     await reolink.playSiren(camera);
   });
 
-  handleIpc('camera:get-device-name', async (_event, input: CameraInput) =>
-    reolink.getCameraName({ ...input, host: normalizeHost(input.host), id: 'preview' }),
-  );
+  handleIpc('camera:get-device-name', async (_event, input: CameraInput) => {
+    if (previewActive || Date.now() < nextPreview) throw new Error('Wait a moment before another name lookup.');
+    const preview = new ReolinkClient();
+    previewActive = true;
+    nextPreview = Date.now() + 1000;
+    try { return await preview.getCameraName({ ...input, host: normalizeHost(input.host), id: 'preview' }); }
+    finally { try { await preview.logoutAll(); } finally { previewActive = false; } }
+  });
 
-  handleIpc('camera:ptz', (_event, id: string, command: PtzCommand) => ptz.send(id, command));
+  function cancelFocusRepeat(id: string, repeatId: string) {
+    if (focusRepeats.get(id) === repeatId) focusRepeats.delete(id);
+  }
+  handleIpc('camera:cancel-focus-repeat', (_event, id, repeatId) => cancelFocusRepeat(id, repeatId));
+  handleIpc('camera:ptz', async (_event, id: string, command: PtzCommand) => {
+    let result: PtzResult | undefined;
+    // Register before queueing so a release during lookup or a slow read is visible.
+    const repeatId = command.kind === 'focusPosition' && command.repeatId;
+    if (repeatId) focusRepeats.set(id, repeatId);
+    try {
+      await ptz.send(id, command, value => {
+        if (command.kind === 'move' || command.kind === 'focusPosition' || command.kind === 'autoFocus') result = value;
+      });
+      return result;
+    } finally {
+      if (repeatId) cancelFocusRepeat(id, repeatId);
+    }
+  });
 
   handleIpc('camera:get-zoom-focus', async (_event, id: string) => {
     return shareCameraRead(id, 'zoom', async () => {
@@ -444,39 +522,46 @@ function registerIpc(): void {
     });
   });
 
-  handleIpc('camera:set-zoom-position', async (_event, id: string, position: number) => {
+  handleIpc('camera:set-zoom-position', async (_event, id: string, position: number | 'max') => {
     // Enqueue before any asynchronous camera lookup, so an immediate Stop or
     // settings change can invalidate this request while that lookup is pending.
-    await ptz.send(id, { kind: 'zoomPosition', position });
-    const camera = await getCachedCamera(id);
-    if (!isReolinkCamera(camera)) return {};
-    return reolink.getZoomFocus(camera);
+    let result: ZoomFocusState = {};
+    await ptz.send(id, { kind: 'zoomPosition', position }, (value) => { if (value !== 'moveConfirmed') result = value; });
+    return result;
   });
 
   handleIpc('camera:save-preset', async (_event, id: string, presetId: number, name: string) => {
     const camera = await getCachedCamera(id);
     if (!isReolinkCamera(camera)) return [];
+    if (!(await controlsFor(camera)).presetWrite) throw new Error('Preset changes unavailable.');
     return reolink.savePreset(camera, presetId, name);
   });
 
   handleIpc('camera:delete-preset', async (_event, id: string, presetId: number) => {
     const camera = await getCachedCamera(id);
     if (!isReolinkCamera(camera)) return [];
+    if (!(await controlsFor(camera)).presetWrite) throw new Error('Preset changes unavailable.');
     return reolink.deletePreset(camera, presetId);
   });
 
   handleIpc('camera:get-snapshot-url', (_event, id: string) => snapshots.getSnapshotUrl(id));
+  handleIpc('camera:release-mjpeg', (_event, url) => snapshots.releaseMjpeg(url));
   handleIpc('camera:get-mjpeg-url', (_event, id: string) => snapshots.getMjpegUrl(id));
   handleIpc('camera:get-webrtc-stream', (_event, id: string) => go2rtc.getStream(id));
   handleIpc('camera:release-stream', (_event, id: string) => go2rtc.invalidateCamera(id));
   handleIpc('stream:get-health', async (event, pageUrl: string) => {
     if (typeof pageUrl !== 'string' || pageUrl.length > 4096) throw new Error('Invalid playback target.');
+    health.videoChecks++;
     if (isPlayerUrl(pageUrl)) {
       const bridge = go2rtc.observePlayback(pageUrl);
       if (bridge.state !== 'running') return { source: 'player', ready: false, frames: 0, frameAgeMs: null, ended: false, mediaError: false, bridge };
-      return { ...await readPlayerHealth(event.sender, pageUrl), bridge };
+      const sample = await readPlayerHealth(event.sender, pageUrl);
+      countFreshFrame(sample);
+      return { ...sample, bridge };
     }
-    return snapshots.getPlaybackHealth(pageUrl);
+    const sample = snapshots.getPlaybackHealth(pageUrl);
+    countFreshFrame(sample);
+    return sample;
   });
   handleIpc('stream:set-audio', async (event, muted: boolean, volume: number) => {
     const window = BrowserWindow.fromWebContents(event.sender);
@@ -485,19 +570,54 @@ function registerIpc(): void {
   });
 }
 
-async function getCachedCamera(id: string): Promise<CameraWithSecret> {
-  const cached = cameraCache.get(id);
-  if (cached) return cached;
+function countFreshFrame(sample: PlaybackSample) {
+  if (!sample.ended && !sample.mediaError && sample.frames > 0 && sample.frameAgeMs !== null && sample.frameAgeMs < 10_000) {
+    health.freshVideoChecks++;
+  }
+}
+
+function cameraReadFailure(error: unknown): never {
+  if (isTlsError(error)) throw new Error('[TLS] Camera HTTPS certificate was not trusted. Verify the fingerprint in settings.');
+  if (isCameraLoginRejection(error)) throw new Error('[LOGIN] Camera login rejected. Check the account and lockout status.');
+  if (error instanceof ReolinkApiError) throw new Error('[ACCESS] Camera function unavailable for this device or account.');
+  throw new Error('[NETWORK] Camera API unavailable. Check network and camera settings.');
+}
+
+async function readProfile(camera: CameraWithSecret) {
   const revision = cameraCacheRevision;
-  const camera = await store.getCameraWithSecret(id);
+  const profile = await reolink.getProfile(camera).catch(error => {
+    health.profilesFailed++;
+    if (revision === cameraCacheRevision) profiles.delete(camera.id);
+    return cameraReadFailure(error);
+  });
+  if (revision !== cameraCacheRevision) throw new Error('Camera settings changed.');
+  health.profilesReceived++;
+  profiles.set(camera.id, { profile, expires: Date.now() + 60_000 });
+  return profile;
+}
+
+async function controlsFor(camera: CameraWithSecret) {
+  const cached = profiles.get(camera.id);
+  const profile = cached && cached.expires > Date.now() ? cached.profile :
+    await shareCameraRead(camera.id, 'profile', () => readProfile(camera));
+  return cameraControls(camera, profile);
+}
+
+async function afterCommit(id: string, state: AppState): Promise<AppState> {
+  try { await go2rtc.invalidateCamera(id); return state; }
+  catch { return { ...state, cleanupWarning: true }; }
+}
+
+async function getCachedCamera(id: string): Promise<CameraWithSecret> {
+  const revision = cameraCacheRevision;
+  const camera = await shareCameraRead(id, 'credentials', () => store.getCameraWithSecret(id));
   if (revision !== cameraCacheRevision) return getCachedCamera(id);
-  cameraCache.set(id, camera);
   return camera;
 }
 
 function invalidateCameraCache(): void {
   cameraCacheRevision += 1;
-  cameraCache.clear();
+  profiles.clear();
   cameraReads.clear();
 }
 
@@ -510,7 +630,9 @@ function shareCameraRead<T>(id: string, operation: string, read: () => Promise<T
   return pending;
 }
 
-function serializeCameraWrite(id: string, operation: string, write: (camera: CameraWithSecret) => Promise<void>): Promise<void> {
+function serializeCameraWrite(id: string, operation: 'ir' | 'white-led',
+  allowed: (controls: ReturnType<typeof cameraControls>) => boolean,
+  write: (camera: CameraWithSecret) => Promise<void>): Promise<void> {
   const key = JSON.stringify([id, operation]);
   const revision = cameraCacheRevision;
   const previous = cameraWrites.get(key) ?? Promise.resolve();
@@ -519,6 +641,9 @@ function serializeCameraWrite(id: string, operation: string, write: (camera: Cam
     const camera = await getCachedCamera(id);
     if (isShuttingDown || revision !== cameraCacheRevision) throw new Error('Camera settings changed. Retry the light setting.');
     if (!isReolinkCamera(camera)) throw new Error('This camera does not support Reolink light controls.');
+    const controls = await controlsFor(camera);
+    if (revision !== cameraCacheRevision || isShuttingDown) throw new Error('Camera settings changed.');
+    if (!allowed(controls)) throw new Error('Light changes unavailable.');
     await write(camera);
   }).finally(() => { if (cameraWrites.get(key) === pending) cameraWrites.delete(key); });
   cameraWrites.set(key, pending);

@@ -20,12 +20,12 @@ beforeEach(() => {
     onOpenPanel: () => () => {}, onCameraEditMode: () => () => {}, onUpdateStatus: () => () => {}, onOpenAbout: () => () => {},
     onPowerState: () => () => {},
     getProfile: async () => profile, getIrLights: async () => undefined, getWhiteLed: async () => undefined, getStreamInfo: async () => ({}),
-    getZoomFocus: async () => ({}), getPresets: async () => [], getMjpegUrl: async () => '',
+    getZoomFocus: async () => ({}), getPresets: async () => [], getMjpegUrl: async () => 'http://127.0.0.1:1234/mjpeg/test',
     getWebRtcStream: async () => ({ pageUrl: 'http://127.0.0.1/stream.html' }), setStreamAudio: async () => undefined,
-    releaseStream: vi.fn(async () => undefined),
+    releaseMjpeg: vi.fn(async () => undefined), releaseStream: vi.fn(async () => undefined),
     getPlaybackHealth: async () => ({ source: 'player', ready: true, frames: 0, frameAgeMs: null, ended: false, mediaError: false }),
     setActiveCamera: async (id: string) => { state = { ...state, activeCameraId: id }; return state; },
-    sendPtz,
+    sendPtz, cancelFocusRepeat: vi.fn(async () => undefined),
   } as unknown as FjoscamApi;
   Object.defineProperty(window, 'fjoscam', { configurable: true, value: api });
 });
@@ -41,6 +41,163 @@ const profile: CameraProfile = { device: { model: 'Synthetic camera', firmware: 
   capabilities: { ptz: true, presets: true, zoomFocus: true, irLights: true, whiteLed: true, siren: false, motion: false, ai: false } };
 
 describe('camera view ownership', () => {
+  it('keeps MJPEG when leaving RTSP and releases it explicitly on Disconnect', async () => {
+    const url = 'http://127.0.0.1:1234/mjpeg/view-A';
+    window.fjoscam.getMjpegUrl = vi.fn(async () => url);
+    vi.spyOn(window.fjoscam, 'getWebRtcStream').mockRejectedValue(new Error('Unavailable'));
+    const view = render(<App />);
+    fireEvent.click(await view.findByText('Use MJPEG fallback'));
+    expect((await view.findByAltText('Camera A live view')).getAttribute('src')).toContain(url);
+    expect(window.fjoscam.releaseStream).toHaveBeenCalledWith('A');
+    expect(window.fjoscam.releaseMjpeg).not.toHaveBeenCalled();
+    fireEvent.click(view.getByRole('button', { name: 'Disconnect' }));
+    expect(window.fjoscam.releaseMjpeg).toHaveBeenCalledWith(url);
+    view.unmount();
+    expect(window.fjoscam.releaseMjpeg).toHaveBeenCalledOnce();
+  });
+
+  it('releases a late URL without retiring the newly opened Panasonic view', async () => {
+    const late = deferred<string>();
+    window.fjoscam.getMjpegUrl = vi.fn().mockReturnValueOnce(late.promise).mockResolvedValue('http://127.0.0.1:1234/mjpeg/new');
+    vi.spyOn(window.fjoscam, 'getState').mockResolvedValue({ cameras: [{ ...cameras[0], kind: 'panasonic' }], activeCameraId: 'A' });
+    const view = render(<App />);
+    await waitFor(() => expect(window.fjoscam.getMjpegUrl).toHaveBeenCalledOnce());
+    fireEvent.click(view.getByRole('button', { name: 'Reconnect' }));
+    await view.findByAltText('Camera A live view');
+    await act(async () => late.resolve('http://127.0.0.1:1234/mjpeg/old'));
+    expect(window.fjoscam.releaseMjpeg).toHaveBeenCalledOnce();
+    expect(window.fjoscam.releaseMjpeg).toHaveBeenCalledWith('http://127.0.0.1:1234/mjpeg/old');
+    expect(view.getByAltText('Camera A live view').getAttribute('src')).toContain('/mjpeg/new');
+    view.unmount();
+    expect(window.fjoscam.releaseMjpeg).toHaveBeenLastCalledWith('http://127.0.0.1:1234/mjpeg/new');
+  });
+
+  it('preserves the alias and player and reuses the refreshed profile', async () => {
+    window.fjoscam.saveCamera = vi.fn();
+    const read = vi.spyOn(window.fjoscam, 'getProfile');
+    window.fjoscam.testCamera = vi.fn(async () => ({ ok: true, message: 'Updated', cameraName: 'Device', profile }));
+    const view = render(<App />);
+    await view.findByTitle('Camera A WebRTC live view');
+    fireEvent.click(view.getByRole('button', { name: /PTZ/ }));
+    await act(async () => fireEvent.click(view.getByTitle('Refresh presets')));
+    expect(read).toHaveBeenCalledOnce();
+    expect(window.fjoscam.saveCamera).not.toHaveBeenCalled();
+    expect(window.fjoscam.releaseStream).not.toHaveBeenCalled();
+    expect(view.getByTitle('Camera A WebRTC live view')).toBeInTheDocument();
+  });
+  it('runs autofocus once, locks manual focus and ignores a late result after a camera switch', async () => {
+    const lens = { zoom: 5, focus: 119, focusRange: { min: 0, max: 230 }, zoomRange: { min: 0, max: 34 } };
+    vi.spyOn(window.fjoscam, 'getProfile').mockResolvedValue({ ...profile,
+      capabilities: { ...profile.capabilities, focus: true, preciseFocus: true, autoFocus: true } });
+    const read = vi.spyOn(window.fjoscam, 'getZoomFocus').mockResolvedValue(lens);
+    const slow = deferred<ZoomFocusState>();
+    sendPtz.mockReturnValueOnce(slow.promise);
+    const view = render(<App />);
+    fireEvent.click(await view.findByRole('button', { name: /PTZ/ }));
+    const button = await view.findByRole('button', { name: 'Autofocus' });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(sendPtz).toHaveBeenCalledExactlyOnceWith('A', { kind: 'autoFocus' });
+    expect(view.getByText('Focusing…')).toBeInTheDocument();
+    expect(view.getByTitle('Focus far')).toBeDisabled();
+    expect(view.getByRole('slider', { name: /Focus position/ })).toBeDisabled();
+    read.mockResolvedValue({ ...lens, focus: 126 });
+    fireEvent.click(view.getByRole('button', { name: /Camera B/ }));
+    await waitFor(() => expect(view.getByRole('slider', { name: /Focus position/ })).toHaveValue('126'));
+    await act(async () => slow.resolve({ ...lens, focus: 110 }));
+    expect(view.getByRole('slider', { name: /Focus position/ })).toHaveValue('126');
+    expect(view.getByTitle('Autofocus')).toBeEnabled();
+    sendPtz.mockRejectedValueOnce(new Error('Focus did not settle.'));
+    fireEvent.click(view.getByTitle('Autofocus'));
+    expect(await view.findByText('Focus did not settle.')).toBeInTheDocument();
+    expect(view.getByTitle('Focus near')).toBeEnabled();
+  });
+  it('sends one focus step on a short tap, waits for lens feedback on hold and cancels the slider on switch', async () => {
+    const focusRange = { min: 0, max: 230 };
+    vi.spyOn(window.fjoscam, 'getProfile').mockResolvedValue({ ...profile, capabilities: { ...profile.capabilities, focus: true, preciseFocus: true } });
+    vi.spyOn(window.fjoscam, 'getZoomFocus').mockResolvedValue({ zoom: 5, focus: 109, focusRange });
+    const slow = deferred<ZoomFocusState>();
+    sendPtz.mockReturnValueOnce(slow.promise).mockResolvedValue({ focus: 109, focusRange });
+    const view = render(<App />);
+    fireEvent.click(await view.findByRole('button', { name: /PTZ/ }));
+    const slider = await view.findByRole('slider', { name: /Focus position/ });
+    const far = view.getByTitle('Focus far');
+    expect(view.queryByTitle('Autofocus')).not.toBeInTheDocument();
+    far.setPointerCapture = vi.fn();
+    vi.useFakeTimers();
+    fireEvent.pointerDown(far, { pointerId: 1, isPrimary: true, button: 0 });
+    fireEvent.pointerUp(far, { pointerId: 1 });
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(sendPtz).toHaveBeenCalledExactlyOnceWith('A', { kind: 'focusPosition', position: 'far' });
+    expect(window.fjoscam.cancelFocusRepeat).not.toHaveBeenCalled();
+    await act(async () => slow.resolve({ focus: 110, focusRange }));
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(slider).toHaveValue('110');
+    expect(sendPtz).toHaveBeenCalledOnce();
+    const near = view.getByTitle('Focus near');
+    fireEvent.keyDown(near, { key: 'Enter' });
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    fireEvent.keyUp(near, { key: 'Enter' });
+    expect(sendPtz).toHaveBeenCalledTimes(3);
+    expect(sendPtz).toHaveBeenLastCalledWith('A', { kind: 'focusPosition', position: 'near', repeatId: expect.any(String) });
+    fireEvent.change(slider, { target: { value: '120' } });
+    fireEvent.change(slider, { target: { value: '121' } });
+    await act(async () => vi.advanceTimersByTimeAsync(200));
+    expect(sendPtz).toHaveBeenCalledTimes(4);
+    expect(sendPtz).toHaveBeenLastCalledWith('A', { kind: 'focusPosition', position: 121 });
+    fireEvent.change(slider, { target: { value: '130' } });
+    await act(async () => fireEvent.click(view.getByRole('button', { name: /Camera B/ })));
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(sendPtz).toHaveBeenCalledTimes(4);
+  });
+  it.each(['pointerUp', 'pointerCancel', 'blur', 'unmount'] as const)('withdraws only the pending focus repeat on %s', async release => {
+    const lens = { zoom: 5, focus: 109, focusRange: { min: 0, max: 230 } };
+    vi.spyOn(window.fjoscam, 'getProfile').mockResolvedValue({ ...profile, capabilities: { ...profile.capabilities, focus: true, preciseFocus: true } });
+    vi.spyOn(window.fjoscam, 'getZoomFocus').mockResolvedValue(lens);
+    const slow = deferred<ZoomFocusState>();
+    sendPtz.mockResolvedValueOnce(lens).mockReturnValueOnce(slow.promise).mockResolvedValue(lens);
+    const view = render(<App />);
+    fireEvent.click(await view.findByRole('button', { name: /PTZ/ }));
+    const button = await view.findByTitle('Focus far');
+    button.setPointerCapture = vi.fn();
+    vi.useFakeTimers();
+    fireEvent.pointerDown(button, { pointerId: 1, isPrimary: true, button: 0 });
+    await act(async () => vi.advanceTimersByTimeAsync(450));
+    expect(sendPtz).toHaveBeenCalledTimes(2);
+    const { repeatId } = sendPtz.mock.calls[1][1];
+    expect(repeatId).toEqual(expect.any(String));
+    if (release === 'unmount') view.unmount();
+    else if (release === 'blur') fireEvent.blur(window);
+    else fireEvent[release](button, { pointerId: 1 });
+    expect(window.fjoscam.cancelFocusRepeat).toHaveBeenCalledExactlyOnceWith('A', repeatId);
+    await act(async () => slow.resolve(lens));
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(sendPtz).toHaveBeenCalledTimes(2);
+    if (release !== 'unmount') expect(view.getByText(/Tap for one step/)).toBeInTheDocument();
+  });
+  it('stops pointer and keyboard focus on release or cancellation', async () => {
+    const view = render(<App />);
+    await view.findByTitle('Camera A WebRTC live view');
+    fireEvent.click(view.getByRole('button', { name: /PTZ/ }));
+    const button = view.getByTitle('Focus near');
+    button.setPointerCapture = vi.fn(); // jsdom does not register synthetic touch IDs.
+    fireEvent.pointerDown(button, { pointerId: 1, isPrimary: true, button: 0 });
+    fireEvent.pointerUp(button, { pointerId: 1 });
+    fireEvent.pointerDown(button, { pointerId: 2, isPrimary: true, button: 0 });
+    fireEvent.pointerCancel(button, { pointerId: 2 });
+    fireEvent.keyDown(button, { code: 'Enter', key: 'Enter' });
+    fireEvent.keyUp(button, { code: 'Enter', key: 'Enter' });
+    expect(sendPtz.mock.calls.map(call => call[1].kind)).toEqual(['focus', 'stop', 'focus', 'stop', 'focus', 'stop']);
+    expect(window.fjoscam.setFullscreen).not.toHaveBeenCalled();
+  });
+  it('opens settings without a network search', async () => {
+    window.fjoscam.discoverCameras = vi.fn();
+    const view = render(<App />);
+    await view.findByTitle('Camera A WebRTC live view');
+    fireEvent.click(view.getByTitle('Add camera'));
+    fireEvent.click(view.getByText('Edit active'));
+    expect(window.fjoscam.discoverCameras).not.toHaveBeenCalled();
+  });
   it('reopens enabled playback after resume without moving the camera', async () => {
     let emit!: (power: 'suspend' | 'resume') => void;
     window.fjoscam.onPowerState = (callback) => { emit = callback; return () => {}; };
@@ -184,6 +341,7 @@ describe('camera view ownership', () => {
     window.fjoscam.discoverCameras = vi.fn().mockRejectedValueOnce(new Error('Synthetic search failure')).mockResolvedValue({ cameras: [], networks: [] });
     const view = render(<App />);
     fireEvent.click(await view.findByRole('button', { name: 'Add camera' }));
+    fireEvent.click(view.getByRole('button', { name: 'Search network' }));
     await view.findByText('Synthetic search failure');
     expect(view.queryByText('Search coverage and limits')).toBeNull();
     fireEvent.click(view.getByRole('button', { name: 'Search again' }));
@@ -199,6 +357,7 @@ describe('camera view ownership', () => {
     const view = render(<App />);
     await view.findByRole('button', { name: 'Add camera' });
     fireEvent.click(view.getByRole('button', { name: 'Add camera' }));
+    fireEvent.click(view.getByRole('button', { name: 'Search network' }));
     const candidate = await view.findByRole('button', { name: /Candidate device/ });
     expect(view.getByText(/only the local \/24 was checked/)).toBeInTheDocument();
     const password = view.getByLabelText(/Password/);
@@ -208,13 +367,17 @@ describe('camera view ownership', () => {
     expect(view.getByLabelText('IP / host')).toHaveValue('10.1.1.2');
   });
   it('ignores a discovery response owned by a closed settings dialog', async () => {
+    window.fjoscam.cancelDiscovery = vi.fn(async () => {});
     const old = deferred<CameraDiscoveryReport>();
     window.fjoscam.discoverCameras = vi.fn().mockImplementationOnce(() => old.promise).mockResolvedValue({ cameras: [], networks: [] });
     const view = render(<App />);
     fireEvent.click(await view.findByRole('button', { name: 'Add camera' }));
+    fireEvent.click(view.getByRole('button', { name: 'Search network' }));
     fireEvent.click(view.getByRole('button', { name: 'Close camera settings' }));
     fireEvent.click(view.getByRole('button', { name: 'Add camera' }));
+    fireEvent.click(view.getByRole('button', { name: 'Search network' }));
     await view.findByText('No cameras found. You can still add one manually.');
+    expect(window.fjoscam.cancelDiscovery).toHaveBeenCalledOnce();
     await act(async () => old.resolve({ cameras: [{ id: 'old', host: '10.0.0.2', name: 'Old candidate', xaddrs: [], scopes: [], ports: {}, source: 'subnet-scan' }], networks: [] }));
     expect(view.queryByRole('button', { name: /Old candidate/ })).toBeNull();
     expect(view.getByRole('button', { name: 'Search again' })).toBeEnabled();
@@ -319,13 +482,13 @@ describe('camera view ownership', () => {
     const led = deferred<WhiteLedState>();
     vi.spyOn(window.fjoscam, 'getProfile').mockResolvedValue(profile);
     window.fjoscam.getIrLights = vi.fn().mockImplementationOnce(() => ir.promise).mockResolvedValue({ mode: 'off', options: ['auto', 'off'] });
-    vi.spyOn(window.fjoscam, 'getWhiteLed').mockImplementationOnce(() => led.promise).mockResolvedValue({ enabled: false, mode: 0, supportsModes: true });
+    vi.spyOn(window.fjoscam, 'getWhiteLed').mockImplementationOnce(() => led.promise).mockResolvedValue({ enabled: false, mode: 0, supportsModes: true, modes: [0, 1, 3] });
     const view = render(<App />);
     await waitFor(() => expect(window.fjoscam.getIrLights).toHaveBeenCalledTimes(1));
     fireEvent.click(view.getByRole('button', { name: /Camera B/ }));
     await waitFor(() => expect(window.fjoscam.getIrLights).toHaveBeenCalledTimes(2));
     fireEvent.click(view.getByRole('button', { name: /Controls/ }));
-    await act(async () => { ir.resolve({ mode: 'auto', options: ['auto', 'off'] }); led.resolve({ enabled: true, mode: 1, supportsModes: true }); });
+    await act(async () => { ir.resolve({ mode: 'auto', options: ['auto', 'off'] }); led.resolve({ enabled: true, mode: 1, supportsModes: true, modes: [0, 1, 3] }); });
     expect(view.getByLabelText('IR')).toHaveValue('off');
     expect(view.getByRole('button', { name: 'Off' })).toHaveClass('selected');
   });
@@ -396,7 +559,7 @@ describe('camera view ownership', () => {
     await act(async () => fireEvent.click(view.getByRole('button', { name: 'Zoom' })));
     await act(async () => vi.advanceTimersByTimeAsync(500));
     expect(playback).toHaveBeenCalledTimes(2);
-    expect(window.fjoscam.setZoomPosition).toHaveBeenCalledExactlyOnceWith('A', Number.MAX_SAFE_INTEGER);
+    expect(window.fjoscam.setZoomPosition).toHaveBeenCalledExactlyOnceWith('A', 'max');
     expect(view.getByTitle('TrackMix WebRTC live view').getAttribute('src')).toContain('lens=1');
   });
 
@@ -439,7 +602,7 @@ describe('camera view ownership', () => {
     window.fjoscam.setWhiteLed = vi.fn(() => pending.promise);
     vi.spyOn(window.fjoscam, 'getProfile').mockResolvedValue(profile);
     window.fjoscam.getIrLights = vi.fn(async (): Promise<IrLightsInfo> => ({ mode: 'off', options: ['off'] }));
-    vi.spyOn(window.fjoscam, 'getWhiteLed').mockResolvedValue({ enabled: false, mode: 0, supportsModes: true });
+    vi.spyOn(window.fjoscam, 'getWhiteLed').mockResolvedValue({ enabled: false, mode: 0, supportsModes: true, modes: [0, 1, 3] });
     const view = render(<App />);
     await waitFor(() => expect(view.getByRole('button', { name: /Controls/ })).toBeInTheDocument());
     fireEvent.click(view.getByRole('button', { name: /Controls/ }));
@@ -566,8 +729,64 @@ describe('truthful playback status', () => {
     expect(zoom).toHaveBeenCalledTimes(4);
   });
 
+  it('switches a lamp independently of mode and brightness, showing only confirmed state', async () => {
+    const capabilities = normalizeCapabilities({ floodLight: { ver: 0, permit: 0 }, supportFLswitch: { ver: 1, permit: 6 },
+      supportFLBrightness: { ver: 1, permit: 4 } }, 0);
+    vi.spyOn(window.fjoscam, 'getProfile').mockResolvedValue({ ...profile, capabilities });
+    const off = { enabled: false, mode: 0, brightness: 85, supportsBrightness: true, modes: [] };
+    const read = deferred<WhiteLedState>();
+    vi.spyOn(window.fjoscam, 'getWhiteLed').mockResolvedValueOnce(off).mockImplementationOnce(() => read.promise).mockResolvedValue(off);
+    window.fjoscam.setWhiteLed = vi.fn().mockResolvedValue(undefined);
+    const view = render(<App />);
+    fireEvent.click(await view.findByRole('button', { name: /Controls/ }));
+    const on = await view.findByRole('button', { name: 'Light on' });
+    expect(view.getByRole('slider', { name: /Light/ })).toBeDisabled();
+    expect(view.queryByRole('button', { name: 'Schedule' })).toBeNull();
+    fireEvent.click(on);
+    await waitFor(() => expect(window.fjoscam.getWhiteLed).toHaveBeenCalledTimes(2));
+    expect(on).toHaveAttribute('aria-pressed', 'false');
+    expect(window.fjoscam.setWhiteLed).toHaveBeenCalledExactlyOnceWith('A', { enabled: true });
+    await act(async () => read.resolve({ ...off, enabled: true }));
+    expect(on).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(view.getByRole('button', { name: 'Light off' }));
+    await waitFor(() => expect(on).toHaveAttribute('aria-pressed', 'false'));
+    expect(window.fjoscam.setWhiteLed).toHaveBeenLastCalledWith('A', { enabled: false });
+  });
+
+  it.each(['success', 'timeout'])('waits for delayed spotlight feedback after %s without repeating the write', async outcome => {
+    vi.spyOn(window.fjoscam, 'getWhiteLed').mockResolvedValueOnce({ enabled: false })
+      .mockResolvedValueOnce({ enabled: false, mode: 0 }).mockResolvedValue({ enabled: true, mode: 0 });
+    window.fjoscam.setWhiteLed = outcome === 'timeout' ? vi.fn().mockRejectedValue(new Error('Timeout')) : vi.fn().mockResolvedValue(undefined);
+    const view = render(<App />);
+    fireEvent.click(await view.findByRole('button', { name: /Controls/ }));
+    const on = await view.findByRole('button', { name: 'Light on' });
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(on));
+    expect(window.fjoscam.getWhiteLed).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(2000));
+    expect(window.fjoscam.getWhiteLed).toHaveBeenCalledTimes(3);
+    expect(window.fjoscam.setWhiteLed).toHaveBeenCalledOnce();
+    expect(on).toHaveAttribute('aria-pressed', 'true');
+    expect(view.getByText('Spotlight on')).toBeInTheDocument();
+  });
+
+  it('ignores late spotlight write readback after switching cameras', async () => {
+    const late = deferred<WhiteLedState>();
+    vi.spyOn(window.fjoscam, 'getWhiteLed').mockResolvedValueOnce({ enabled: false })
+      .mockImplementationOnce(() => late.promise).mockResolvedValue({ enabled: false });
+    window.fjoscam.setWhiteLed = vi.fn().mockResolvedValue(undefined);
+    const view = render(<App />);
+    fireEvent.click(await view.findByRole('button', { name: /Controls/ }));
+    fireEvent.click(await view.findByRole('button', { name: 'Light on' }));
+    await waitFor(() => expect(window.fjoscam.getWhiteLed).toHaveBeenCalledTimes(2));
+    fireEvent.click(view.getByRole('button', { name: /Camera B/ }));
+    await waitFor(() => expect(window.fjoscam.getWhiteLed).toHaveBeenCalledTimes(3));
+    await act(async () => late.resolve({ enabled: true }));
+    expect(view.getByRole('button', { name: 'Light off' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
   it('coalesces pending spotlight changes and cancels unsent edits when changing camera', async () => {
-    vi.spyOn(window.fjoscam, 'getWhiteLed').mockResolvedValue({ enabled: false, mode: 0, brightness: 10, supportsModes: true, supportsBrightness: true });
+    vi.spyOn(window.fjoscam, 'getWhiteLed').mockResolvedValue({ enabled: false, mode: 0, brightness: 10, supportsModes: true, modes: [0, 1, 3], supportsBrightness: true });
     const first = deferred<void>();
     window.fjoscam.setWhiteLed = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(undefined);
     const view = render(<App />);
@@ -617,7 +836,56 @@ describe('truthful playback status', () => {
 });
 
 describe('reported camera capabilities', () => {
-  it.each(['unsupported', 'read-only', 'unknown'] as const)('blocks buttons, keyboard commands and background zoom for %s capabilities', async (kind) => {
+  it('preserves TrackMix zoom on lens change, offers absolute steps and restores optical controls on the RLC', async () => {
+    const tracking = { ...profile, device: { model: 'Reolink TrackMix WiFi' },
+      capabilities: { ...profile.capabilities, hybridZoom: true, zoomRead: true, focus: false } };
+    vi.spyOn(window.fjoscam, 'getProfile').mockImplementation(async id => id === 'A' ? tracking : profile);
+    vi.spyOn(window.fjoscam, 'getZoomFocus').mockResolvedValue({ zoom: 1500, zoomRange: { min: 1000, max: 6000 } });
+    window.fjoscam.setZoomPosition = vi.fn(async (_id, position) => ({ zoom: Number(position) }));
+    window.fjoscam.setStreamChannel = vi.fn(async (_id, streamChannel) =>
+      ({ activeCameraId: 'A', cameras: [{ ...cameras[0], streamChannel }, cameras[1]] }));
+    const view = render(<App />);
+    fireEvent.click(await view.findByRole('button', { name: /PTZ/ }));
+    await view.findByText(/Select Zoom above/);
+    expect(view.queryByTitle('Focus far')).toBeNull();
+    expect(window.fjoscam.getZoomFocus).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { code: 'NumpadMultiply' });
+    fireEvent.click(view.getByRole('button', { name: 'Zoom' }));
+    const slider = await view.findByRole('slider', { name: /Hybrid zoom/ });
+    expect(slider).toHaveAttribute('aria-valuetext', '1.5×');
+    expect(slider).toHaveAttribute('step', '100');
+    vi.useFakeTimers();
+    const settle = () => act(async () => vi.advanceTimersByTimeAsync(400));
+    await settle();
+    expect(window.fjoscam.setZoomPosition).not.toHaveBeenCalled();
+    fireEvent.click(view.getByTitle('Zoom in (0.1×)'));
+    await settle();
+    expect(window.fjoscam.setZoomPosition).toHaveBeenLastCalledWith('A', 1600);
+    fireEvent.keyDown(window, { code: 'NumpadDivide' });
+    await settle();
+    expect(window.fjoscam.setZoomPosition).toHaveBeenLastCalledWith('A', 1500);
+    fireEvent.keyDown(slider, { key: '*' });
+    await settle();
+    expect(window.fjoscam.setZoomPosition).toHaveBeenLastCalledWith('A', 1600);
+    fireEvent.keyDown(window, { key: '/' });
+    await settle();
+    expect(window.fjoscam.setZoomPosition).toHaveBeenLastCalledWith('A', 1500);
+    fireEvent.keyDown(window, { key: '/', ctrlKey: true });
+    await settle();
+    expect(window.fjoscam.setZoomPosition).toHaveBeenCalledTimes(4);
+    fireEvent.change(slider, { target: { value: '2500' } });
+    await settle();
+    expect(window.fjoscam.setZoomPosition).toHaveBeenLastCalledWith('A', 2500);
+    expect(sendPtz).not.toHaveBeenCalled();
+    fireEvent.click(view.getByTitle('Zoom out (0.1×)'));
+    await act(async () => fireEvent.click(view.getByRole('button', { name: /Camera B/ })));
+    await settle();
+    expect(window.fjoscam.setZoomPosition).toHaveBeenCalledTimes(5);
+    expect(view.getByTitle('Focus far')).toBeEnabled();
+    expect(view.getByTitle('Zoom in (hold)')).toBeEnabled();
+    expect(view.getByRole('slider', { name: /Optical zoom/ })).toBeEnabled();
+  });
+  it.each(['unsupported', 'read-only', 'unknown'] as const)('blocks commands and permits only reported status reads for %s capabilities', async (kind) => {
     const flag = kind === 'unsupported' ? { ver: 0, permit: 7 } : kind === 'read-only' ? { ver: 2, permit: 4 } : undefined;
     vi.spyOn(window.fjoscam, 'getProfile').mockResolvedValue({ ...profile, capabilities: normalizeCapabilities({ ptzType: flag, ptzCtrl: flag, ptzPreset: flag, ledControl: flag, floodLight: flag, alarmAudio: flag }, 0) });
     const zoom = vi.spyOn(window.fjoscam, 'getZoomFocus');
@@ -640,7 +908,9 @@ describe('reported camera capabilities', () => {
     fireEvent.keyDown(window, { code: 'Digit1' });
     expect(sendPtz).not.toHaveBeenCalled();
     expect(window.fjoscam.setZoomPosition).not.toHaveBeenCalled();
-    expect(zoom).not.toHaveBeenCalled(); expect(presets).not.toHaveBeenCalled(); expect(light).not.toHaveBeenCalled();
+    expect(presets).not.toHaveBeenCalled();
+    expect(zoom).toHaveBeenCalledTimes(kind === 'read-only' ? 1 : 0);
+    expect(light).toHaveBeenCalledTimes(kind === 'read-only' ? 1 : 0);
   });
 
   it('does not carry polling permission across a switch to an unsupported camera', async () => {
@@ -700,6 +970,7 @@ describe('reported camera capabilities', () => {
     await act(async () => fireEvent.click(view.getByRole('button', { name: /Camera B/ })));
     expect(view.queryByRole('button', { name: /PTZ/ })).toBeNull();
     expect(view.queryByText('Preset 1')).toBeNull();
+    expect(window.fjoscam.releaseMjpeg).toHaveBeenCalledWith('http://127.0.0.1:1234/mjpeg/test');
     expect(profiles).not.toHaveBeenCalled();
   });
 
@@ -715,6 +986,92 @@ describe('reported camera capabilities', () => {
     await waitFor(() => expect(view.getByRole('button', { name: 'Wide' })).toBeInTheDocument());
     expect(window.fjoscam.saveCamera).toHaveBeenCalledWith(expect.objectContaining({ lensMode: 'dual' }), 'A');
   });
+});
+
+describe('autofocus after pan or tilt', () => {
+  const label = 'Autofocus after pan or tilt';
+  const lens = { zoom: 5, focus: 109, focusRange: { min: 0, max: 230 }, zoomRange: { min: 0, max: 34 } };
+  const tick = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+  const scans = () => sendPtz.mock.calls.filter(([, cmd]) => cmd.kind === 'autoFocus');
+  async function open() {
+    sendPtz.mockImplementation(async (_id, cmd) => cmd.kind === 'move' ? 'moveConfirmed' : undefined);
+    vi.spyOn(window.fjoscam, 'getProfile').mockResolvedValue({ ...profile,
+      capabilities: { ...profile.capabilities, focus: true, preciseFocus: true, autoFocus: true } });
+    vi.spyOn(window.fjoscam, 'getZoomFocus').mockResolvedValue(lens);
+    const view = render(<App />);
+    fireEvent.click(await view.findByRole('button', { name: /PTZ/ }));
+    const toggle = await view.findByLabelText(label);
+    await view.findByTitle('Autofocus');
+    return { view, toggle };
+  }
+  afterEach(() => localStorage.clear());
+  it('defaults to off, remembers each camera separately and hides on unsupported cameras', async () => {
+    const { view, toggle } = await open();
+    expect(toggle).not.toBeChecked();
+    vi.useFakeTimers();
+    fireEvent.keyDown(window, { code: 'ArrowRight' });
+    fireEvent.keyUp(window, { code: 'ArrowRight' });
+    await tick(1500);
+    expect(scans()).toHaveLength(0);
+    vi.useRealTimers();
+    fireEvent.click(toggle);
+    fireEvent.click(view.getByRole('button', { name: /Camera B/ }));
+    expect(await view.findByLabelText(label)).not.toBeChecked();
+    fireEvent.click(view.getByRole('button', { name: /Camera A/ }));
+    expect(await view.findByLabelText(label)).toBeChecked();
+    vi.mocked(window.fjoscam.getProfile).mockResolvedValue(profile);
+    await act(async () => fireEvent.click(view.getByRole('button', { name: /Camera B/ })));
+    expect(view.queryByLabelText(label)).toBeNull();
+  });
+  it('waits for confirmed Stop, then combines mouse pan and keyboard tilt into one scan', async () => {
+    const { view, toggle } = await open();
+    fireEvent.click(toggle);
+    vi.useFakeTimers();
+    const stop = deferred<void>();
+    sendPtz.mockResolvedValueOnce('moveConfirmed').mockReturnValueOnce(stop.promise);
+    const right = view.getByTitle('Right');
+    fireEvent.mouseDown(right);
+    fireEvent.mouseUp(right);
+    fireEvent.mouseLeave(right);
+    await tick(2000);
+    expect(sendPtz.mock.calls.map(([, c]) => c.kind)).toEqual(['move', 'stop']);
+    await act(async () => stop.resolve());
+    await tick(700);
+    fireEvent.keyDown(toggle, { code: 'ArrowUp' });
+    await tick(1700);
+    expect(scans()).toHaveLength(0);
+    fireEvent.keyUp(toggle, { code: 'ArrowUp' });
+    await tick(999);
+    expect(scans()).toHaveLength(0);
+    await tick(2000);
+    expect(sendPtz.mock.calls.map(([, c]) => c.kind)).toEqual(['move', 'stop', 'move', 'stop', 'autoFocus']);
+    expect(scans()[0][0]).toBe('A');
+  });
+  it.each(['off', 'switch', 'blur', 'manual', 'zoom', 'disconnect', 'skipped move', 'failed move', 'failed stop', 'stop'])(
+    'drops a pending scan on %s', async reason => {
+      const { view, toggle } = await open();
+      fireEvent.click(toggle);
+      vi.useFakeTimers();
+      if (reason === 'failed move') sendPtz.mockRejectedValueOnce(new Error('Move failed'));
+      if (reason === 'failed stop') sendPtz.mockResolvedValueOnce('moveConfirmed').mockRejectedValueOnce(new Error('Stop failed'));
+      if (reason === 'skipped move') sendPtz.mockResolvedValueOnce(undefined);
+      if (reason === 'manual') sendPtz.mockResolvedValueOnce('moveConfirmed').mockResolvedValueOnce(undefined).mockResolvedValueOnce(lens);
+      fireEvent.keyDown(window, { code: 'KeyW' });
+      fireEvent.keyUp(window, { code: 'KeyW' });
+      await tick(100);
+      if (reason === 'off') fireEvent.click(toggle);
+      if (reason === 'switch') fireEvent.click(view.getByRole('button', { name: /Camera B/ }));
+      if (reason === 'blur') fireEvent.blur(window);
+      if (reason === 'manual') {
+        fireEvent.keyDown(view.getByTitle('Focus near'), { key: 'Enter' });
+        fireEvent.keyUp(view.getByTitle('Focus near'), { key: 'Enter' });
+      }
+      if (reason === 'zoom') fireEvent.keyDown(window, { code: 'NumpadMultiply' });
+      if (reason === 'disconnect') fireEvent.click(view.getByRole('button', { name: 'Disconnect' }));
+      if (reason === 'stop') fireEvent.click(view.getByTitle('Stop'));
+      await tick(2500);
+      expect(scans()).toHaveLength(0);
+    });
 });
 
 describe('held PTZ controls', () => {
@@ -768,7 +1125,7 @@ describe('saved generic stream settings', () => {
     const replacement = 'rtsps://user:synthetic-replacement@192.0.2.3/private-path';
     fireEvent.change(view.getByPlaceholderText('Leave blank to keep saved URL'), { target: { value: replacement } });
     fireEvent.click(view.getByText('Save camera'));
-    await waitFor(() => expect(window.fjoscam.saveCamera).toHaveBeenLastCalledWith(expect.objectContaining({ streamUrl: replacement, host: '192.0.2.3' }), 'A'));
+    await waitFor(() => expect(window.fjoscam.saveCamera).toHaveBeenLastCalledWith(expect.objectContaining({ streamUrl: replacement, host: '' }), 'A'));
     await waitFor(() => expect(playback).toHaveBeenCalledTimes(3));
   });
 
@@ -783,6 +1140,7 @@ describe('saved generic stream settings', () => {
     fireEvent.click(view.getByTitle('Add camera'));
     fireEvent.change(view.getByLabelText('Camera type'), { target: { value: 'generic' } });
     expect((view.getByPlaceholderText('rtsp:// or rtsps:// address') as HTMLInputElement).value).toBe('');
+    await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Close camera settings' })); });
   });
 });
 
@@ -858,5 +1216,6 @@ describe('explicit ONVIF compatibility setting', () => {
     expect(view.queryByRole('checkbox', { name: 'Allow unencrypted ONVIF PTZ fallback' })).toBeNull();
     fireEvent.change(view.getByLabelText('Camera type'), { target: { value: 'reolink' } });
     expect(view.getByRole('checkbox', { name: 'Allow unencrypted ONVIF PTZ fallback' })).not.toBeChecked();
+    await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Close camera settings' })); });
   });
 });

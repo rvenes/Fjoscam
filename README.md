@@ -40,7 +40,7 @@ This copies source and build configuration into a new `out/dependency-check-*` d
 
 Dependency status and remaining release checks are recorded in [the dependency progress log](docs/utbetring-dependencies-framdrift.md). Electron is pinned to the supported 43 series to retain macOS 12 compatibility; review its support deadline before the next release. Electron 42+ downloads its binary on first CLI use; `npx --no-install install-electron` can prepare it explicitly after `npm ci` for offline work.
 
-`npm run build` first runs `npm run verify:vendor`, an offline size/SHA-256 check of all three bundled go2rtc inputs, their embedded Go dependency metadata and collected license notices. A mismatch stops the build; it never downloads or replaces a binary. The [third-party notice index](vendor/go2rtc/THIRD-PARTY-NOTICES.md) covers the 34 recorded Go modules; provenance, inventory scope and the controlled upgrade procedure are in [vendor/go2rtc/README.md](vendor/go2rtc/README.md). Verify these repository inputs before platform signing, which may change packaged executable bytes.
+`npm run build` first runs `npm run verify:vendor`, an offline size/SHA-256 check of all three bundled go2rtc inputs, their embedded Go dependency metadata and collected license notices. A mismatch stops the build; it never downloads or replaces a binary. The [third-party notice index](vendor/go2rtc/THIRD-PARTY-NOTICES.md) covers the 36 recorded Go modules; provenance, inventory scope and the controlled upgrade procedure are in [vendor/go2rtc/README.md](vendor/go2rtc/README.md). Verify these repository inputs before platform signing, which may change packaged executable bytes.
 
 Packaging includes only the go2rtc binary for the requested target (Windows x64, macOS x64 or macOS arm64), plus all notices and source provenance. The `afterPack` hook selects and verifies it before signing; the existing Mac `afterSign` check remains in place. Development builds still use the repository's platform binaries.
 
@@ -56,7 +56,7 @@ On Windows the unpacked executable is normally:
 dist\win-unpacked\Fjoscam.exe
 ```
 
-Create installer/update artifacts for the current platform with:
+Creating release installers requires a configured signing identity. See [the signing checklist](RELEASING.md) before running
 
 ```powershell
 npm run dist
@@ -66,7 +66,7 @@ CI runs tests and the normal build on Windows and macOS. It does not package, si
 
 ## Finding cameras
 
-**Add camera → Search again** combines ONVIF multicast with unauthenticated TCP port checks on private IPv4 networks. One ONVIF response no longer prevents the port checks. **Search coverage and limits** shows each eligible interface, its subnet and the addresses checked. The search honours the network mask up to /22; larger networks are limited to the interface's local /24, with a total cap of 2048 unique addresses. Own addresses, network/broadcast and /31–/32 networks are skipped. IPv6, public addresses and other VLANs can be entered manually.
+Opening settings or editing a camera does not start discovery. Closing the form cancels multicast and stops scheduling TCP checks. **Add camera → Search network** combines ONVIF multicast with unauthenticated TCP port checks on private IPv4 networks. One ONVIF response no longer prevents the port checks. **Search coverage and limits** shows each eligible interface, its subnet and the addresses checked. The search honours the network mask up to /22; larger networks are limited to the interface's local /24, with a total cap of 2048 unique addresses. Own addresses, network/broadcast and /31–/32 networks are skipped. IPv6, public addresses and other VLANs can be entered manually.
 
 Results are possible cameras: an open port or advertised name does not establish the device's identity or brand. Verify a device before entering its credentials. Selecting a candidate clears any password/stream URL already typed in the new-camera form. Discovery never changes saved camera addresses or sends their passwords to a newly found IP. ONVIF multicast currently uses the system-selected interface; manual entry remains available when multicast routing or a firewall prevents discovery.
 
@@ -79,8 +79,16 @@ Multicast replies must be valid SOAP/WS-Discovery XML and refer to the current p
 - Arrow keys, WASD, or numpad directions: move PTZ; `Numpad 5`: stop.
 - Number keys `1`–`9` recall matching preset IDs; `0` recalls preset 10.
 - Numpad `+` / `-`: adjust PTZ speed.
-- Numpad `*` / `/`: adjust optical zoom on supported Reolink cameras.
+- Numpad `*` / `/` adjust optical zoom on supported Reolink cameras or hybrid zoom in the TrackMix WiFi tracking view.
 - Numpad decimal: toggle audio mute on non-Panasonic streams.
+
+On supported TrackMix WiFi cameras, select **Zoom** above the video and open **PTZ**. The hybrid zoom slider covers 1.0× to 6.0×. Each button or keypad step changes magnification by 0.1×. Switching views preserves the camera's current zoom. **Wide** keeps the overview. Manual focus is hidden on this profile.
+
+On the RLC-823A and RLC-523WA with focus read/write permission, tap **Focus near** or **Focus far** for one lens step. Holding repeats after the camera confirms each position. The slider selects an absolute position in the camera's range. These controls do not change the autofocus setting.
+
+On these two models, **Autofocus** between the focus buttons starts a new lens scan at the current optical zoom. It requires zoom read/write access and permission to read the autofocus setting. Enable Auto Focus on the camera first. The image may blur briefly while the lens moves. Fjoscam waits for the reported position to settle, typically 10–15 seconds. Check the live image to see which subject the camera selected.
+
+Select **Autofocus after pan or tilt** in the PTZ panel to run the same scan one second after the camera acknowledges Stop on release. The option is off by default and saved locally per camera. It works with the direction buttons, live image and keyboard. A new move restarts the wait. Manual focus, zoom, a preset, switching cameras or leaving the window cancels a pending scan. The option does not change the camera's own settings.
 
 Reolink and generic streams have app-level volume and mute controls. Loud siren actions and camera/preset deletion require confirmation.
 
@@ -93,7 +101,7 @@ Camera state is stored in the Electron user-data directory, normally:
 %APPDATA%\fjoscam\cameras.json.bak
 ```
 
-Camera reads and writes are serialized and use atomic replacement plus a validated last-known-good backup. Saved passwords and complete generic RTSP/RTSPS URLs are encrypted with Electron `safeStorage`. The main process decrypts them when a camera operation needs them; normal renderer state returns neither saved passwords nor saved stream URLs. When editing a generic camera, leave the URL field blank to keep its saved address, or enter a complete replacement.
+Camera reads and writes are serialized and use atomic replacement plus a validated last-known-good backup. Saved passwords and complete generic RTSP/RTSPS URLs are encrypted with Electron `safeStorage`. The main process decrypts them when a camera operation needs them; normal renderer state returns neither saved passwords nor saved stream URLs. Changing a password-based camera target, account, type or transport requires entering the password again. When editing a generic camera, leave the URL field blank to keep its saved address, or enter a complete replacement.
 
 If the main configuration is missing or corrupt and a valid backup is used, a notice stays beside the camera list for the rest of the session. Check the list and settings: recent changes may be missing. Repeating an unchanged camera/channel/quality/order setting preserves the historical backup instead of rotating it unnecessarily. When recovery was needed, that same action can still repair the main file atomically.
 
@@ -158,17 +166,19 @@ Held ONVIF movement renews the short one-second camera timeout after each succes
 
 When movement uses ONVIF, Stop follows that transport and retains the profile used for the movement even if its response was lost. Saving or removing a camera blocks new movements and waits for a stop attempt with the old settings. Offline cameras can still be edited; a failed stop request cannot confirm physical rest.
 
-Explicit NVR channel/preset mapping, Media2 and HTTPS ONVIF remain follow-up work. The [original ONVIF progress log](docs/utbetring-onvif-framdrift.md) records earlier limitations; the discovery and movement logs above describe the subsequent fixes.
+Presets use the Reolink API. Fjoscam cannot infer an ONVIF preset token from a Reolink preset number. Explicit NVR channel/preset mapping, Media2 and HTTPS ONVIF remain follow-up work. The [original ONVIF progress log](docs/utbetring-onvif-framdrift.md) records earlier limitations; the discovery and movement logs above describe the subsequent fixes.
 
 ## Updates and releases
 
 On OS suspend, Fjoscam attempts PTZ Stop and pauses playback. On resume it attempts Stop before reopening enabled playback; it never replays movement or reconnects a manually disconnected view. Quality and audio choices are preserved. An offline camera cannot acknowledge Stop.
 
-For local troubleshooting, **Help → About Fjoscam → Save diagnostics…** saves an explicit JSON allowlist of runtime information and anonymous setting categories. No camera names, IDs, addresses, usernames, credentials, stream URLs, certificate contents, images or raw logs are included. Nothing is uploaded. This is not a connection test; memory covers only the main process.
+The viewer warns about stalled video in full screen after ten seconds without a new frame. Once a previously working player has been frozen for twenty seconds, Fjoscam can reopen it once at the selected quality. The player needs to receive live frames before another automatic attempt. A manual retry remains available.
+
+For local troubleshooting, **Help → About Fjoscam → Save diagnostics…** saves an explicit JSON allowlist of runtime information, anonymous setting categories and aggregate counts of camera profile and video checks since launch. No camera names, IDs, addresses, usernames, credentials, stream URLs, certificate contents, images or raw logs are included. Nothing is uploaded. This is not a connection test; memory covers only the main process.
 
 Packaged builds use `electron-updater` with the generic feed at `https://venes.org/fjoscam/`.
 
-Downloads and installation require explicit actions. Before starting an installer, Fjoscam waits for accepted camera/settings work, attempts PTZ Stop, closes playback connections and logs out. If the local video process cannot exit, installation is blocked. Failed preparation leaves the app usable for retry; reconnect playback if needed. The Windows package smoke check tests this ordering with a fake installer, not an actual update installation.
+Downloads and installation require explicit actions. On Windows the running app and the downloaded installer must have valid Authenticode signatures with matching signer subjects. The installer must be timestamped. Before starting an installer, Fjoscam waits for accepted camera/settings work, attempts PTZ Stop, closes playback connections and logs out. If the local video process cannot exit, installation is blocked. Failed preparation leaves the app usable for retry; reconnect playback if needed. The Windows package smoke check tests this ordering with a fake installer, not an actual update installation.
 
 - Windows uses an NSIS installer and `latest.yml`.
 - macOS has Intel and Apple Silicon ZIP/DMG artifacts and `latest-mac.yml`.

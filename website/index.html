@@ -57,7 +57,7 @@
       <a class="btn secondary" href="https://github.com/rvenes/Fjoscam">GitHub · MIT License</a>
     </div>
     <p class="download-note">
-      Version 1.0.9 · Windows x64 · macOS 12 or later, Apple Silicon or Intel.<br>Mac packages are Apple Development signed, but not notarized by Apple. Windows packages are unsigned; your operating system may show an installation warning.
+      Windows x64 1.0.10 · macOS 1.0.9 for Apple Silicon and Intel (macOS 12 or later).<br>Windows packages are unsigned and may trigger an installation warning. Mac packages are Apple Development signed and have not been notarized by Apple.
     </p>
 
     <div class="tagrow">
@@ -86,8 +86,19 @@
     </p>
   </section>
 
+  <section id="release-1-0-10">
+    <h2>What’s new in Fjoscam 1.0.10 for Windows</h2>
+    <ul class="feature-list">
+      <li><span class="good">Precise focus</span><br>Tap for a small adjustment or hold to repeat on supported Reolink cameras. Use Autofocus once or enable Autofocus after pan or tilt for each camera.</li>
+      <li><span class="good">TrackMix WiFi hybrid zoom</span><br>Zoom between wide and close-up views using both lenses.</li>
+      <li><span class="good">Camera controls and video</span><br>Improved infrared and spotlight controls, MJPEG playback and connection handling. Includes go2rtc 1.9.15.</li>
+    </ul>
+    <p>This Windows build is unsigned. Compare the installer’s SHA-256 with the release notes on GitHub before running it. Version 1.0.10 requires a verified publisher for in-app installation, so users of this build will need to install the next version manually.</p>
+    <p><a class="btn secondary" href="https://github.com/rvenes/Fjoscam/blob/main/docs/release-1.0.10.md">Read the 1.0.10 release notes and checksum</a></p>
+  </section>
+
   <section id="release-1-0-9">
-    <h2>What’s new in Fjoscam 1.0.9</h2>
+    <h2>Fjoscam 1.0.9 for macOS and Windows</h2>
     <p class="muted">Released 22 September 2026. Clearer certificate recovery for camera controls, playback recovery after sleep, and private local diagnostics.</p>
     <ul class="feature-list">
       <li><span class="good">Restore HTTPS camera controls</span><br>A persistent warning explains why video can work while PTZ or presets are blocked. Review HTTPS certificate opens the correct camera directly at certificate inspection.</li>
@@ -243,9 +254,12 @@ function yamlValue(text, key){
   return match ? match[1].trim().replace(/^'|'$/g,'') : '';
 }
 
-function firstYamlUrl(text){
-  const match = text.match(/^\s*-\s+url:\s*(.+)$/m);
-  return match ? match[1].trim().replace(/^'|'$/g,'') : '';
+function feedFiles(text){
+  if(text.length > 65536 || (text.match(/^version:/gm) || []).length !== 1) throw new Error('Invalid feed');
+  const version = yamlValue(text,'version');
+  if(!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version)) throw new Error('Invalid version');
+  const urls = [...text.matchAll(/^[ \t]*-[ \t]+url:[ \t]*(.+)$/gm)].map(match => match[1].trim().replace(/^'|'$/g,''));
+  return {version,urls};
 }
 
 async function loadWindows(){
@@ -255,9 +269,9 @@ async function loadWindows(){
     if(!response.ok) throw new Error('Could not load latest.yml');
 
     const text = await response.text();
-    const version = yamlValue(text,'version');
-    const fileUrl = yamlValue(text,'path') || firstYamlUrl(text);
-    if(!fileUrl) throw new Error('No Windows installer found');
+    const {version,urls} = feedFiles(text);
+    const fileUrl = 'Fjoscam Setup ' + version + '.exe';
+    if(yamlValue(text,'path') !== fileUrl || urls.length !== 1 || urls[0] !== fileUrl) throw new Error('Invalid installer');
 
     btn.href = encodeURI(fileUrl);
     btn.textContent = version ? 'Download Windows ' + version : 'Download Windows';
@@ -277,12 +291,12 @@ async function loadMac(){
     if(!response.ok) throw new Error('Could not load latest-mac.yml');
 
     const text = await response.text();
-    const version = yamlValue(text,'version');
-    if(!version) throw new Error('No Mac version found');
+    const {version,urls} = feedFiles(text);
 
     const armFile = 'Fjoscam-' + version + '-arm64.dmg';
     const intelFile = 'Fjoscam-' + version + '.dmg';
 
+    if(!urls.includes(armFile) || !urls.includes(intelFile)) throw new Error('Missing disk images');
     armBtn.href = encodeURI(armFile);
     armBtn.textContent = 'Download Mac Apple Silicon ' + version;
     armBtn.classList.remove('disabled');
